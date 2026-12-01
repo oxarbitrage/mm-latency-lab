@@ -154,3 +154,53 @@ fn opens_gzip_files() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(n, 9);
 }
+
+#[test]
+fn venue_clock_reorders_within_the_window() {
+    let h = r#"{"v":2,"venue":"x","symbol":"y","tick":"1","lot":"1"}"#;
+    let lines = [
+        r#"{"t":100,"k":"osnap","b":[],"a":[]}"#, // before any venue time: gets 50
+        r#"{"t":110,"et":50,"k":"add","id":1,"sd":"b","px":9,"qty":1}"#,
+        r#"{"t":120,"et":60,"k":"add","id":2,"sd":"b","px":9,"qty":1}"#,
+        r#"{"t":125,"et":55,"k":"trade","px":9,"qty":1}"#, // re-sorted before the add at 60
+        r#"{"t":130,"k":"reset"}"#,                        // barrier at 60
+        r#"{"t":140,"et":58,"k":"del","id":1}"#,           // after the barrier: 60
+        r#"{"t":500,"et":400,"k":"del","id":2}"#,
+        r#"{"t":700,"et":600,"k":"del","id":4}"#, // 400 is yielded now
+        r#"{"t":710,"et":200,"k":"del","id":3}"#, // later than the window: clamped to 400
+    ];
+    let text = format!("{h}\n{}\n", lines.join("\n"));
+    let mut vc = event_log::VenueClock::new(Reader::new(text.as_bytes()).unwrap(), 100);
+    let got: Vec<(u64, String)> = vc
+        .by_ref()
+        .map(|x| {
+            let (k, r) = x.unwrap();
+            (
+                k,
+                format!("{:?}", r.event)
+                    .split([' ', '(', '{'])
+                    .next()
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    let keys: Vec<u64> = got.iter().map(|g| g.0).collect();
+    assert_eq!(keys, vec![50, 50, 55, 60, 60, 60, 400, 400, 600]);
+    let kinds: Vec<&str> = got.iter().map(|g| g.1.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "OrderSnapshot",
+            "Order",
+            "Trade",
+            "Order",
+            "Reset",
+            "Order",
+            "Order",
+            "Order",
+            "Order"
+        ]
+    );
+    assert_eq!(vc.late(), 1);
+}

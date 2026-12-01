@@ -6,7 +6,7 @@ A localhost lab: recorded order books are replayed into a simulated exchange, a 
 quotes against it, and `tc netem` adds delay, jitter and loss between them. Sweeping the latency
 gives the main result, a **P&L-vs-latency curve** for a given strategy and venue.
 
-> Status: step 1 (replay and simulated exchange) done; step 2 (the market-making bot) next. No results yet.
+> Status: steps 1–2 done; step 3a (in-process latency sweep) done, first results in [docs/RESULTS.md](docs/RESULTS.md); step 3b (`tc netem`) not built.
 
 ## Plan
 
@@ -30,7 +30,8 @@ Details: [docs/PLAN.md](docs/PLAN.md).
 |---|---|
 | [`book-feed`](crates/book-feed) | Order book with explicit sync states, sequence-gap detection and resync |
 | [`event-log`](crates/event-log) | Venue-neutral event files (JSON Lines) for deterministic replay: [docs/EVENT-FORMAT.md](docs/EVENT-FORMAT.md) |
-| [`matching-sim`](crates/matching-sim) | Simulated exchange: replay, latency, pessimistic and exact-queue fill models |
+| [`matching-sim`](crates/matching-sim) | Simulated exchange: replay, feed and order latency, pessimistic and exact-queue fill models |
+| [`mm-bot`](crates/mm-bot) | Avellaneda–Stoikov and fixed-spread quoters, calibration, and the latency sweep runner |
 
 ## Scope
 

@@ -79,6 +79,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-bot"
+version = "0.0.1"
+dependencies = [
+ "book-feed",
+ "event-log",
+ "matching-sim",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

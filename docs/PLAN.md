@@ -47,13 +47,34 @@ exchange that accepts our orders and fills them under a pessimistic queue model.
 - A trivial fixed-spread quoter runs against it and produces fills, markouts and P&L. ✅
 - Gap and resync behaviour is covered by tests. ✅
 
-## Step 2: market-making bot
-Avellaneda–Stoikov with inventory skew; GLFT later. Reports fill rate, markouts, adverse selection,
-inventory and P&L.
+## Step 2: market-making bot (done)
+`mm-bot` crate:
+- `AvellanedaStoikov`: reservation price `mid − q·γσ²τ` (q in order sizes), spread
+  `γσ²τ + (2/γ)·ln(1 + γ/k)`, constant horizon τ; never crosses; inventory limit `q_max`; keeps a quote
+  while it is within `requote_ticks` of its target.
+- `FixedSpread`: baseline that joins the touch or quotes a fixed distance from mid.
+- `Calibrator`: σ² from one-second mid changes; `k`, `A` from a log-linear fit of how often trades reach
+  depth δ from mid (λ(δ) = A·e^(−kδ)).
+- Metrics per run (from `matching-sim`): fills, volume, P&L, markouts at 1 s / 10 s / 60 s (adverse
+  selection), max and time-weighted mean |inventory|.
+- GLFT: later.
 
 ## Step 3: latency sweep
-Bot and simulated exchange as separate processes over loopback/veth, `tc netem` delay, jitter and loss
-in both directions. Output: P&L vs latency (0.1, 1, 10, 50 ms), with run-to-run variance.
+### 3a. In-process sweep (done)
+- `matching-sim` has a feed latency (venue → bot: market data and fills, through the bot's own copy of the
+  book) and an order latency (bot → venue). The sweep sets both to `L` (round trip `2L`).
+- Replays run on the **venue's clock** (`event_log::VenueClock`): the recording point's own delay (~140 ms
+  for these Bitstamp recordings) would otherwise swamp sub-millisecond latencies.
+- `cargo run --release -p mm-bot --example sweep -- run ...`: every strategy × fill model × latency in one
+  pass per day, days in parallel; a CSV row per run and a summary across days (mean P&L/day ± standard error).
+- Protocol: calibrate and choose γ on calibration days only, then freeze; sweep the held-out days. Results:
+  [RESULTS.md](RESULTS.md).
+
+### 3b. Network sweep with `tc netem` (not built)
+Bot and simulated exchange as separate processes over veth, `tc netem` delay, jitter and loss in both
+directions. Its job is to check 3a against a real network stack (jitter, loss, kernel queuing) at a few
+points, not to replace it: netem delays wall-clock time, so a replay must run in real time (a day takes a
+day), which limits it to short windows.
 
 ## Step 4: simulated competitors
 Agent-based market makers with different latencies and quoting rules; injected spikes, gaps and toxic

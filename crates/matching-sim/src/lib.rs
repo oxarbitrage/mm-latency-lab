@@ -1,10 +1,14 @@
 //! Simulated exchange: replay recorded market data and fill a strategy's orders under a
 //! queue model.
 //!
-//! The replay clock is each record's local receive time. After every event the
-//! [`Strategy`] sees the book and returns [`Action`]s; they reach the simulated venue
-//! [`Config::order_latency_ns`] later. Our orders never change the recorded book (no
-//! market impact): fills are counterfactual.
+//! The replay clock is whatever time the caller passes to [`Sim::step`]: the venue's own
+//! timestamps for latency work (see `event_log::VenueClock`), or local receive times. The
+//! venue applies each event at its time. The strategy sees it, through its own copy of
+//! the book, [`Config::feed_latency_ns`] later, and its places and cancels reach the venue
+//! [`Config::order_latency_ns`] after it sends them; fills reach the strategy with the
+//! feed latency too. Our orders never change the recorded book (no market impact): fills
+//! are counterfactual. Simplification: the strategy's list of open orders is the venue's
+//! current one (acks are not delayed).
 //!
 //! Two fill models ([`FillModel`]):
 //!
@@ -40,6 +44,8 @@ pub struct Config {
     pub model: FillModel,
     /// Strategy → venue delay for places and cancels, ns.
     pub order_latency_ns: u64,
+    /// Venue → strategy delay for market data and fills, ns.
+    pub feed_latency_ns: u64,
     /// How long a removed ahead order still blocks fills at our price, ns.
     pub ahead_grace_ns: u64,
     /// Maker fee in basis points of notional (negative = rebate).
@@ -57,6 +63,7 @@ impl Default for Config {
         Self {
             model: FillModel::Pessimistic,
             order_latency_ns: 0,
+            feed_latency_ns: 0,
             ahead_grace_ns: 100_000_000,
             maker_fee_bps: 0.0,
             tick: 1.0,
@@ -152,6 +159,12 @@ pub struct Report {
     pub last_mid: Option<f64>,
     /// Per horizon: (horizon ns, fills measured, summed markout in quote currency).
     pub markouts: Vec<(u64, u64, f64)>,
+    /// Largest |inventory| reached, lots.
+    pub max_abs_inventory: i64,
+    /// Time integral of |inventory|, lot·ns.
+    pub abs_inventory_ns: f64,
+    /// First and last replay time seen.
+    pub span: Option<(u64, u64)>,
 }
 
 impl Report {
@@ -159,6 +172,14 @@ impl Report {
     pub fn pnl(&self, cfg: &Config) -> f64 {
         let inv = self.inventory as f64 * cfg.lot;
         self.cash + self.last_mid.map_or(0.0, |m| inv * m * cfg.tick)
+    }
+
+    /// Time-weighted mean |inventory|, base currency.
+    pub fn mean_abs_inventory(&self, cfg: &Config) -> f64 {
+        match self.span {
+            Some((a, b)) if b > a => self.abs_inventory_ns / (b - a) as f64 * cfg.lot,
+            _ => 0.0,
+        }
     }
 
     /// Traded notional, quote currency.
@@ -182,6 +203,12 @@ struct Ours {
     removed_ahead: HashMap<OrderId, u64>,
 }
 
+#[derive(Debug, Clone)]
+enum ViewItem {
+    Market(Event),
+    Fill(Fill),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Pending {
     arrive: u64,
@@ -194,6 +221,8 @@ struct Pending {
 pub struct Sim<S> {
     cfg: Config,
     feed: Feed,
+    view: Feed,
+    view_queue: VecDeque<(u64, ViewItem)>,
     strategy: S,
     next_id: OurId,
     orders: Vec<Ours>,
@@ -235,6 +264,8 @@ impl<S: Strategy> Sim<S> {
             markout_queue: vec![VecDeque::new(); cfg.markout_ns.len()],
             cfg,
             feed: Feed::new(),
+            view: Feed::new(),
+            view_queue: VecDeque::new(),
             strategy,
             next_id: 1,
             orders: Vec::new(),
@@ -248,11 +279,20 @@ impl<S: Strategy> Sim<S> {
         &self.strategy
     }
 
-    /// Replay one record: deliver due actions, apply the event, fill our orders, then
-    /// let the strategy react.
+    /// Replay one record at time `t` (non-decreasing): first everything scheduled up to
+    /// `t` (our orders reaching the venue, market data and fills reaching the strategy),
+    /// then the venue applies the event and fills our orders.
     pub fn step(&mut self, t: u64, event: &Event) {
         self.report.events += 1;
-        self.deliver(t);
+        self.advance(t);
+        match self.report.span {
+            None => self.report.span = Some((t, t)),
+            Some((a, last)) => {
+                self.report.abs_inventory_ns +=
+                    self.report.inventory.unsigned_abs() as f64 * t.saturating_sub(last) as f64;
+                self.report.span = Some((a, t.max(last)));
+            }
+        }
         match event {
             Event::Trade {
                 px,
@@ -270,26 +310,60 @@ impl<S: Strategy> Sim<S> {
             self.report.last_mid = m;
         }
         self.settle_markouts(t, m);
-        let view: Vec<OpenOrder> = self
-            .orders
-            .iter()
-            .map(|o| OpenOrder {
-                id: o.id,
-                side: o.side,
-                px: o.px,
-                left: o.left,
-                live: o.live,
-                cancelling: o.cancelling,
-            })
-            .collect();
-        let actions = self.strategy.on_market(t, self.feed.book(), &view);
-        for action in actions {
-            self.send(t, action);
+        self.view_queue.push_back((
+            t + self.cfg.feed_latency_ns,
+            ViewItem::Market(event.clone()),
+        ));
+    }
+
+    /// Process, in time order, our orders reaching the venue and market data / fills
+    /// reaching the strategy, up to and including `t`. On a tie the venue side goes first.
+    fn advance(&mut self, t: u64) {
+        loop {
+            let venue = self.pending.front().map(|p| p.arrive).filter(|a| *a <= t);
+            let view = self.view_queue.front().map(|v| v.0).filter(|a| *a <= t);
+            match (venue, view) {
+                (Some(a), Some(v)) if a <= v => self.deliver_one(),
+                (Some(_), None) => self.deliver_one(),
+                (_, Some(v)) => {
+                    let (_, item) = self.view_queue.pop_front().expect("checked");
+                    match item {
+                        ViewItem::Fill(f) => self.strategy.on_fill(&f),
+                        ViewItem::Market(e) => {
+                            self.view.apply(&e);
+                            let orders: Vec<OpenOrder> = self
+                                .orders
+                                .iter()
+                                .map(|o| OpenOrder {
+                                    id: o.id,
+                                    side: o.side,
+                                    px: o.px,
+                                    left: o.left,
+                                    live: o.live,
+                                    cancelling: o.cancelling,
+                                })
+                                .collect();
+                            let actions = self.strategy.on_market(v, self.view.book(), &orders);
+                            for action in actions {
+                                self.send(v, action);
+                            }
+                        }
+                    }
+                }
+                (None, None) => break,
+            }
         }
     }
 
+    /// Deliver everything still scheduled (in-flight orders, market data and fills not
+    /// yet seen by the strategy).
+    pub fn drain(&mut self) {
+        self.advance(u64::MAX);
+    }
+
     /// End the run and return the report.
-    pub fn finish(self) -> Report {
+    pub fn finish(mut self) -> Report {
+        self.drain();
         self.report
     }
 
@@ -330,29 +404,27 @@ impl<S: Strategy> Sim<S> {
         });
     }
 
-    fn deliver(&mut self, t: u64) {
-        while self.pending.front().is_some_and(|p| p.arrive <= t) {
-            let p = self.pending.pop_front().expect("checked");
-            match p.action {
-                Action::Cancel(id) => self.orders.retain(|o| o.id != id),
-                Action::Place { side, px, .. } => {
-                    let book = self.feed.book();
-                    let would_cross = book.is_some_and(|b| match side {
-                        Side::Bid => b.best_ask().is_some_and(|(a, _)| px >= a),
-                        Side::Ask => b.best_bid().is_some_and(|(b, _)| px <= b),
-                    });
-                    if would_cross {
-                        self.report.rejected += 1;
-                        self.orders.retain(|o| o.id != p.id);
-                        continue;
-                    }
-                    let ahead: HashSet<OrderId> = book
-                        .map(|b| b.queue(side, px).into_iter().map(|(id, _)| id).collect())
-                        .unwrap_or_default();
-                    if let Some(o) = self.orders.iter_mut().find(|o| o.id == p.id) {
-                        o.live = true;
-                        o.ahead = ahead;
-                    }
+    fn deliver_one(&mut self) {
+        let p = self.pending.pop_front().expect("checked");
+        match p.action {
+            Action::Cancel(id) => self.orders.retain(|o| o.id != id),
+            Action::Place { side, px, .. } => {
+                let book = self.feed.book();
+                let would_cross = book.is_some_and(|b| match side {
+                    Side::Bid => b.best_ask().is_some_and(|(a, _)| px >= a),
+                    Side::Ask => b.best_bid().is_some_and(|(b, _)| px <= b),
+                });
+                if would_cross {
+                    self.report.rejected += 1;
+                    self.orders.retain(|o| o.id != p.id);
+                    return;
+                }
+                let ahead: HashSet<OrderId> = book
+                    .map(|b| b.queue(side, px).into_iter().map(|(id, _)| id).collect())
+                    .unwrap_or_default();
+                if let Some(o) = self.orders.iter_mut().find(|o| o.id == p.id) {
+                    o.live = true;
+                    o.ahead = ahead;
                 }
             }
         }
@@ -426,6 +498,10 @@ impl<S: Strategy> Sim<S> {
                 Side::Ask => -1,
             };
             self.report.inventory += sign * q as i64;
+            self.report.max_abs_inventory = self
+                .report
+                .max_abs_inventory
+                .max(self.report.inventory.abs());
             self.report.cash -= sign as f64 * notional + fee;
             self.report.fees += fee;
             let fill = Fill {
@@ -440,7 +516,8 @@ impl<S: Strategy> Sim<S> {
             for queue in &mut self.markout_queue {
                 queue.push_back((t, side, opx, q));
             }
-            self.strategy.on_fill(&fill);
+            self.view_queue
+                .push_back((t + self.cfg.feed_latency_ns, ViewItem::Fill(fill)));
             self.report.fills.push(fill);
         }
     }
@@ -553,6 +630,7 @@ mod tests {
         for (t, e) in events {
             sim.step(*t, e);
         }
+        sim.drain();
         let fills = sim.strategy().fills.clone();
         (sim.finish(), fills)
     }
@@ -692,6 +770,29 @@ mod tests {
         assert_eq!(mid(f.book()), Some(100.0));
         f.apply(&add(30, Side::Bid, 102, 1));
         assert_eq!(mid(f.book()), None);
+    }
+
+    #[test]
+    fn feed_latency_delays_what_the_strategy_sees() {
+        // with 50 ns feed latency, the order is placed when the strategy first sees the
+        // book (t = 50), so the trade through at 40 misses it
+        let ev = vec![(0, osnap()), (40, sell(98, 1, 2)), (60, sell(98, 1, 2))];
+        let c = Config {
+            feed_latency_ns: 50,
+            ..cfg(FillModel::Pessimistic)
+        };
+        let (r, _) = run(c, &ev, bid99());
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].t, 60);
+    }
+
+    #[test]
+    fn inventory_statistics() {
+        let ev = vec![(0, osnap()), (10, sell(98, 2, 2)), (110, sell(98, 1, 2))];
+        let (r, _) = run(cfg(FillModel::Pessimistic), &ev, bid99());
+        assert_eq!(r.max_abs_inventory, 2);
+        // |inv| = 2 from t = 10 to 110, over a span of 110
+        assert!((r.mean_abs_inventory(&cfg(FillModel::Pessimistic)) - 200.0 / 110.0).abs() < 1e-12);
     }
 
     #[test]

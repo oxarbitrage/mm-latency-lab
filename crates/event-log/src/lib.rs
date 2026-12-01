@@ -14,6 +14,7 @@
 //! Version 2 adds order-level records (`osnap`, `add`, `mod`, `del`), `reset`, and
 //! the maker and taker order ids on trades. Version 1 files read unchanged.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -400,6 +401,126 @@ pub fn open(path: impl AsRef<Path>) -> Result<Reader<Box<dyn BufRead>>, Error> {
         Box::new(BufReader::new(file))
     };
     Reader::new(input)
+}
+
+/// Re-times records on the venue's clock: yields `(venue_ns, record)` in non-decreasing
+/// venue time.
+///
+/// A record's venue time is its `exch_ns`. Records are re-sorted within `window_ns`
+/// (venues interleave channels, so receive order and venue order differ slightly). A
+/// record that arrives more than the window late is clamped to the last time already
+/// yielded and counted in [`VenueClock::late`].
+///
+/// Records without a venue time get the newest venue time seen so far. `osnap` and `reset`
+/// records are **barriers**: they keep their place in the stream (newest venue time so
+/// far), and nothing received after a barrier is sorted before it. (An `osnap` written
+/// by a converter that rolled a snapshot forward describes the book as received, not at
+/// its `et`.) Records before the first venue time get the first venue time.
+pub struct VenueClock<I> {
+    inner: I,
+    window: u64,
+    buf: BTreeMap<(u64, u64), Record>,
+    pre: Vec<Record>,
+    seq: u64,
+    newest: Option<u64>,
+    yielded: u64,
+    floor: u64,
+    late: u64,
+    done: bool,
+}
+
+impl<I> VenueClock<I> {
+    /// Wrap a record iterator.
+    pub fn new(inner: I, window_ns: u64) -> Self {
+        Self {
+            inner,
+            window: window_ns,
+            buf: BTreeMap::new(),
+            pre: Vec::new(),
+            seq: 0,
+            newest: None,
+            yielded: 0,
+            floor: 0,
+            late: 0,
+            done: false,
+        }
+    }
+
+    /// Records that arrived later than the window and were clamped.
+    pub fn late(&self) -> u64 {
+        self.late
+    }
+
+    fn insert(&mut self, key: u64, r: Record) {
+        let key = key.max(self.floor);
+        let key = if key < self.yielded {
+            self.late += 1;
+            self.yielded
+        } else {
+            key
+        };
+        self.buf.insert((key, self.seq), r);
+        self.seq += 1;
+    }
+}
+
+impl<I: Iterator<Item = Result<Record, Error>>> Iterator for VenueClock<I> {
+    type Item = Result<(u64, Record), Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((&(k, _), _)) = self.buf.first_key_value() {
+                let ripe = self
+                    .newest
+                    .is_some_and(|n| k.saturating_add(self.window) <= n);
+                if self.done || ripe {
+                    let ((k, _), r) = self.buf.pop_first().expect("checked");
+                    self.yielded = k;
+                    return Some(Ok((k, r)));
+                }
+            }
+            if self.done {
+                return None;
+            }
+            match self.inner.next() {
+                None => {
+                    self.done = true;
+                    // a stream with no venue times at all: keep receive times
+                    for r in std::mem::take(&mut self.pre) {
+                        let t = r.recv_ns;
+                        self.insert(t, r);
+                    }
+                }
+                Some(Err(e)) => return Some(Err(e)),
+                Some(Ok(r)) => {
+                    let barrier = matches!(r.event, Event::OrderSnapshot { .. } | Event::Reset);
+                    let venue = if barrier { None } else { r.exch_ns };
+                    match (venue, self.newest) {
+                        (Some(v), _) => {
+                            if self.newest.is_none() {
+                                for p in std::mem::take(&mut self.pre) {
+                                    if matches!(p.event, Event::OrderSnapshot { .. } | Event::Reset)
+                                    {
+                                        self.floor = v;
+                                    }
+                                    self.insert(v, p);
+                                }
+                            }
+                            self.newest = Some(self.newest.map_or(v, |n| n.max(v)));
+                            self.insert(v, r);
+                        }
+                        (None, Some(n)) => {
+                            if barrier {
+                                self.floor = self.floor.max(n);
+                            }
+                            self.insert(n, r)
+                        }
+                        (None, None) => self.pre.push(r),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Writes one event file. Records must come in non-decreasing receive time.

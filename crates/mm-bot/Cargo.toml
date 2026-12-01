@@ -1,0 +1,19 @@
+[package]
+name = "mm-bot"
+description = "Market-making strategies for matching-sim: Avellaneda–Stoikov and a fixed-spread baseline, plus calibration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+book-feed = { path = "../book-feed" }
+matching-sim = { path = "../matching-sim" }
+
+[dev-dependencies]
+event-log = { path = "../event-log" }
+
+[lints]
+workspace = true
