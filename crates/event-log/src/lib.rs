@@ -5,20 +5,25 @@
 //! `docs/EVENT-FORMAT.md`.
 //!
 //! ```text
-//! {"v":1,"venue":"example","symbol":"BTC-USD","tick":"0.01","lot":"0.00001"}
+//! {"v":2,"venue":"example","symbol":"BTC-USD","tick":"0.01","lot":"0.00001"}
 //! {"t":1000,"et":990,"k":"snap","seq":10,"b":[[9900,5]],"a":[[10100,3]]}
 //! {"t":2000,"k":"delta","s0":11,"s1":11,"c":[["b",10000,2]]}
 //! {"t":3000,"et":2950,"k":"trade","px":10100,"qty":1,"taker":"b"}
 //! ```
+//!
+//! Version 2 adds order-level records (`osnap`, `add`, `mod`, `del`), `reset`, and
+//! the maker and taker order ids on trades. Version 1 files read unchanged.
 
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 
-use book_feed::{Change, Event, Side};
+use book_feed::{Change, Event, OrderEvent, RestingOrder, Side};
 use serde::{Deserialize, Serialize};
 
-/// Format version written and accepted by this crate.
-pub const VERSION: u32 = 1;
+/// The newest format version; readers accept `1..=VERSION`.
+pub const VERSION: u32 = 2;
 
 /// The first line of a file: which market, and how to read its integers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +84,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "i/o: {e}"),
             Error::Parse { line, msg } => write!(f, "line {line}: {msg}"),
             Error::MissingHeader => write!(f, "missing header line"),
-            Error::Version(v) => write!(f, "unsupported format version {v} (want {VERSION})"),
+            Error::Version(v) => write!(f, "unsupported format version {v} (want 1..={VERSION})"),
             Error::OutOfOrder { line, prev, got } => {
                 write!(f, "line {line}: receive time {got} < previous {prev}")
             }
@@ -142,7 +147,40 @@ enum WireEvent {
         qty: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         taker: Option<WireSide>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mo: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<u64>,
     },
+    Osnap {
+        b: Vec<(u64, i64, u64)>,
+        a: Vec<(u64, i64, u64)>,
+    },
+    Add {
+        id: u64,
+        sd: WireSide,
+        px: i64,
+        qty: u64,
+    },
+    Mod {
+        id: u64,
+        px: i64,
+        qty: u64,
+    },
+    Del {
+        id: u64,
+    },
+    Reset {},
+}
+
+fn resting(list: &[RestingOrder]) -> Vec<(u64, i64, u64)> {
+    list.iter().map(|o| (o.id, o.px, o.qty)).collect()
+}
+
+fn unresting(list: Vec<(u64, i64, u64)>) -> Vec<RestingOrder> {
+    list.into_iter()
+        .map(|(id, px, qty)| RestingOrder { id, px, qty })
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,11 +218,36 @@ impl From<&Record> for WireRecord {
                     .map(|c| (c.side.into(), c.px, c.qty))
                     .collect(),
             },
-            Event::Trade { px, qty, taker } => WireEvent::Trade {
+            Event::Trade {
+                px,
+                qty,
+                taker,
+                maker_order,
+                taker_order,
+            } => WireEvent::Trade {
                 px: *px,
                 qty: *qty,
                 taker: taker.map(Into::into),
+                mo: *maker_order,
+                to: *taker_order,
             },
+            Event::OrderSnapshot { bids, asks } => WireEvent::Osnap {
+                b: resting(bids),
+                a: resting(asks),
+            },
+            Event::Order(OrderEvent::Add { id, side, px, qty }) => WireEvent::Add {
+                id: *id,
+                sd: (*side).into(),
+                px: *px,
+                qty: *qty,
+            },
+            Event::Order(OrderEvent::Modify { id, px, qty }) => WireEvent::Mod {
+                id: *id,
+                px: *px,
+                qty: *qty,
+            },
+            Event::Order(OrderEvent::Delete { id }) => WireEvent::Del { id: *id },
+            Event::Reset => WireEvent::Reset {},
         };
         WireRecord {
             t: r.recv_ns,
@@ -223,11 +286,32 @@ impl WireRecord {
                         .collect(),
                 }
             }
-            WireEvent::Trade { px, qty, taker } => Event::Trade {
+            WireEvent::Trade {
+                px,
+                qty,
+                taker,
+                mo,
+                to,
+            } => Event::Trade {
                 px,
                 qty,
                 taker: taker.map(Into::into),
+                maker_order: mo,
+                taker_order: to,
             },
+            WireEvent::Osnap { b, a } => Event::OrderSnapshot {
+                bids: unresting(b),
+                asks: unresting(a),
+            },
+            WireEvent::Add { id, sd, px, qty } => Event::Order(OrderEvent::Add {
+                id,
+                side: sd.into(),
+                px,
+                qty,
+            }),
+            WireEvent::Mod { id, px, qty } => Event::Order(OrderEvent::Modify { id, px, qty }),
+            WireEvent::Del { id } => Event::Order(OrderEvent::Delete { id }),
+            WireEvent::Reset {} => Event::Reset,
         };
         Ok(Record {
             recv_ns: self.t,
@@ -254,7 +338,7 @@ impl<R: BufRead> Reader<R> {
             line: 1,
             msg: format!("header: {e}"),
         })?;
-        if header.v != VERSION {
+        if !(1..=VERSION).contains(&header.v) {
             return Err(Error::Version(header.v));
         }
         Ok(Self {
@@ -304,6 +388,18 @@ impl<R: BufRead> Iterator for Reader<R> {
             }));
         }
     }
+}
+
+/// Open an event file for reading; a name ending in `.gz` is decompressed.
+pub fn open(path: impl AsRef<Path>) -> Result<Reader<Box<dyn BufRead>>, Error> {
+    let path = path.as_ref();
+    let file = File::open(path)?;
+    let input: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "gz") {
+        Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+    Reader::new(input)
 }
 
 /// Writes one event file. Records must come in non-decreasing receive time.

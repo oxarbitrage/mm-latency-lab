@@ -21,8 +21,12 @@ exchange that accepts our orders and fills them under a pessimistic queue model.
 - `event-log` crate; spec in [EVENT-FORMAT.md](EVENT-FORMAT.md). JSON Lines, one market per file,
   integer ticks and lots, two clocks (local receive time `t` drives replay; venue time `et` optional).
 - A binary format comes later only if replay speed needs it.
+- Version 2 adds order-level records and `reset`; `book-feed` keeps a FIFO queue per price, so an order's
+  queue position (`qty_ahead`) is exact on order-level data.
+- `cargo run --release -p event-log --example replay_stats -- FILE...` replays files and reports sync time,
+  crossed-book time, anomalies, and where each trade's maker order was.
 - Converters from a recorder's own format live with the recorder, not here. Fixtures in this repo are
-  short captures from public venues, or synthetic (`fixtures/synthetic-gap.jsonl`).
+  short captures from public venues, or synthetic (`fixtures/synthetic-*.jsonl`).
 
 ### 1c. `matching-sim`
 - Replays events in timestamp order; our orders enter the same clock.

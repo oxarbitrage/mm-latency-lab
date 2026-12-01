@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 
-use book_feed::{Applied, Feed, Side, SyncState};
+use book_feed::{Anomaly, Applied, Feed, Side, SyncState};
 use event_log::{Error, Reader, Writer};
 
 fn fixture(name: &str) -> PathBuf {
@@ -50,7 +50,13 @@ fn synthetic_gap_replays_through_the_feed() {
 
 #[test]
 fn write_then_read_round_trips_byte_for_byte() {
-    let text = std::fs::read_to_string(fixture("synthetic-gap.jsonl")).unwrap();
+    for name in ["synthetic-gap.jsonl", "synthetic-l3.jsonl"] {
+        round_trip(name);
+    }
+}
+
+fn round_trip(name: &str) {
+    let text = std::fs::read_to_string(fixture(name)).unwrap();
     let r = Reader::new(text.as_bytes()).unwrap();
     let header = r.header().clone();
     let records: Vec<_> = r.map(Result::unwrap).collect();
@@ -89,7 +95,62 @@ fn rejects_out_of_order_and_bad_lines() {
     let errs: Vec<_> = Reader::new(unknown.as_bytes()).unwrap().collect();
     assert!(matches!(errs[0], Err(Error::Parse { line: 2, .. })));
 
-    let v2 = r#"{"v":2,"venue":"x","symbol":"y","tick":"1","lot":"1"}"#;
-    assert!(matches!(Reader::new(v2.as_bytes()), Err(Error::Version(2))));
+    let v3 = r#"{"v":3,"venue":"x","symbol":"y","tick":"1","lot":"1"}"#;
+    assert!(matches!(Reader::new(v3.as_bytes()), Err(Error::Version(3))));
+
+    let extra = format!("{h}\n{{\"t\":1,\"k\":\"del\",\"id\":1,\"x\":2}}\n");
+    let errs: Vec<_> = Reader::new(extra.as_bytes()).unwrap().collect();
+    assert!(matches!(errs[0], Err(Error::Parse { line: 2, .. })));
     assert!(matches!(Reader::new(&b""[..]), Err(Error::MissingHeader)));
+}
+
+#[test]
+fn synthetic_l3_replays_with_exact_queues() {
+    let r = event_log::open(fixture("synthetic-l3.jsonl")).unwrap();
+    let mut feed = Feed::new();
+    let mut out = Vec::new();
+    for rec in r {
+        out.push(feed.apply(&rec.unwrap().event));
+        if out.len() == 2 {
+            // order 6 joined behind 1 and 2 at 9999
+            assert_eq!(feed.book().unwrap().qty_ahead(6), Some(800));
+        }
+        if out.len() == 5 {
+            // 1 partly filled (keeps its place), 2 cancelled
+            let b = feed.book().unwrap();
+            assert_eq!(b.queue(Side::Bid, 9999), vec![(1, 300), (6, 100)]);
+            assert_eq!(b.qty_ahead(6), Some(300));
+        }
+    }
+    assert_eq!(
+        out,
+        vec![
+            Applied::Updated,
+            Applied::Updated,
+            Applied::Unchanged, // trade
+            Applied::Updated,
+            Applied::Updated,
+            Applied::Reset,
+            Applied::Unchanged, // del while unsynced
+            Applied::Updated,   // resync
+            Applied::Anomaly(Anomaly::UnknownOrder),
+        ]
+    );
+    assert_eq!((feed.resets(), feed.anomalies()), (1, 1));
+}
+
+#[test]
+fn opens_gzip_files() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("event-log-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("l3.jsonl.gz");
+    let mut gz =
+        flate2::write::GzEncoder::new(File::create(&path).unwrap(), flate2::Compression::fast());
+    gz.write_all(&std::fs::read(fixture("synthetic-l3.jsonl")).unwrap())
+        .unwrap();
+    gz.finish().unwrap();
+    let n = event_log::open(&path).unwrap().map(Result::unwrap).count();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(n, 9);
 }
