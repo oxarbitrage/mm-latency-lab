@@ -1,0 +1,14 @@
+[package]
+name = "book-feed"
+description = "Order book with explicit sync states, sequence-gap detection and resync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
