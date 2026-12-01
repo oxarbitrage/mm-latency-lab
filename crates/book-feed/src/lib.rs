@@ -1,9 +1,17 @@
 //! Order book with explicit sync states, sequence-gap detection and resync.
 //!
 //! A [`Feed`] starts [`SyncState::Unsynced`]. A [`Event::Snapshot`] makes it
-//! [`SyncState::Synced`]. A [`Event::Delta`] whose sequence number is not exactly
-//! `last + 1` is a gap: the feed drops its book, goes `Unsynced` and waits for the
-//! next snapshot. Deltas at or below the snapshot's sequence are stale and ignored.
+//! [`SyncState::Synced`]. A [`Event::Delta`] carries a range of venue sequence
+//! numbers `first..=last`:
+//!
+//! - `last <= applied`: stale (normal right after a snapshot), ignored;
+//! - `first <= applied + 1 <= last`: continuous, applied;
+//! - otherwise: a gap. The feed drops its book, goes `Unsynced` and waits for the
+//!   next snapshot.
+//!
+//! A single-update venue simply uses `first == last`. A snapshot without a sequence
+//! number (top-of-book or top-N polls) syncs the book, but a delta can't be checked
+//! against it, so a delta after an unsequenced snapshot counts as a gap.
 //!
 //! Prices and quantities are integers (ticks and lots), so book levels can be map
 //! keys and replays are exact.
@@ -20,34 +28,54 @@ pub type Seq = u64;
 /// Book side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    /// Bids.
+    /// Bids (for a trade's taker: the buyer).
     Bid,
-    /// Asks.
+    /// Asks (for a trade's taker: the seller).
     Ask,
+}
+
+/// One level change inside a delta. `qty == 0` removes the level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    /// Side of the level.
+    pub side: Side,
+    /// Level price.
+    pub px: Px,
+    /// New quantity at that level.
+    pub qty: Qty,
 }
 
 /// One market-data event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Full book. Replaces whatever the feed held.
+    /// A book image. Replaces whatever the feed held.
     Snapshot {
-        /// Sequence number of the snapshot.
-        seq: Seq,
+        /// Venue sequence number of the image, if the venue gives one.
+        seq: Option<Seq>,
+        /// `None`: the full book. `Some(n)`: only the top `n` levels per side are known.
+        depth: Option<u32>,
         /// `(price, qty)` bid levels.
         bids: Vec<(Px, Qty)>,
         /// `(price, qty)` ask levels.
         asks: Vec<(Px, Qty)>,
     },
-    /// Set one level's quantity; `qty == 0` removes the level.
+    /// Level changes covering venue sequence numbers `first..=last`.
     Delta {
-        /// Sequence number; must be exactly the previous one plus one.
-        seq: Seq,
-        /// Side of the level.
-        side: Side,
-        /// Level price.
+        /// First sequence number covered.
+        first: Seq,
+        /// Last sequence number covered.
+        last: Seq,
+        /// The level changes, applied in order.
+        changes: Vec<Change>,
+    },
+    /// A trade print. Doesn't change the book.
+    Trade {
+        /// Trade price.
         px: Px,
-        /// New quantity at that level.
+        /// Trade quantity.
         qty: Qty,
+        /// The taker's side, if known (`Bid` = buyer-initiated).
+        taker: Option<Side>,
     },
 }
 
@@ -56,10 +84,10 @@ pub enum Event {
 pub enum SyncState {
     /// No valid book: consumers must not quote.
     Unsynced,
-    /// The book reflects every update up to `last_seq`.
+    /// The book is valid.
     Synced {
-        /// Last applied sequence number.
-        last_seq: Seq,
+        /// Last applied sequence number; `None` after an unsequenced snapshot.
+        applied: Option<Seq>,
     },
 }
 
@@ -68,13 +96,13 @@ pub enum SyncState {
 pub enum Applied {
     /// The book changed.
     Updated,
-    /// A stale or pre-snapshot event; nothing changed.
-    Ignored,
+    /// The book didn't change (a stale delta, a delta while unsynced, or a trade).
+    Unchanged,
     /// A sequence gap: the book was dropped and the feed is now unsynced.
     Gap {
-        /// Sequence number expected.
-        expected: Seq,
-        /// Sequence number received.
+        /// Sequence number expected next (`None` if the book had no sequence).
+        expected: Option<Seq>,
+        /// First sequence number received.
         got: Seq,
     },
 }
@@ -84,6 +112,7 @@ pub enum Applied {
 pub struct Book {
     bids: BTreeMap<Px, Qty>,
     asks: BTreeMap<Px, Qty>,
+    depth: Option<u32>,
 }
 
 impl Book {
@@ -97,9 +126,14 @@ impl Book {
         self.asks.iter().next().map(|(p, q)| (*p, *q))
     }
 
-    /// Displayed quantity at a price on one side.
+    /// Displayed quantity at a price on one side (0 if the level is absent).
     pub fn qty_at(&self, side: Side, px: Px) -> Qty {
         self.levels(side).get(&px).copied().unwrap_or(0)
+    }
+
+    /// `Some(n)` if only the top `n` levels per side are known.
+    pub fn depth(&self) -> Option<u32> {
+        self.depth
     }
 
     fn levels(&self, side: Side) -> &BTreeMap<Px, Qty> {
@@ -166,33 +200,55 @@ impl Feed {
 
     /// Apply one event.
     pub fn apply(&mut self, event: &Event) -> Applied {
-        match (event, self.state) {
-            (Event::Snapshot { seq, bids, asks }, _) => {
-                self.book = Book::default();
+        match event {
+            Event::Trade { .. } => Applied::Unchanged,
+            Event::Snapshot {
+                seq,
+                depth,
+                bids,
+                asks,
+            } => {
+                self.book = Book {
+                    depth: *depth,
+                    ..Book::default()
+                };
                 for &(px, qty) in bids {
                     self.book.set(Side::Bid, px, qty);
                 }
                 for &(px, qty) in asks {
                     self.book.set(Side::Ask, px, qty);
                 }
-                self.state = SyncState::Synced { last_seq: *seq };
+                self.state = SyncState::Synced { applied: *seq };
                 Applied::Updated
             }
-            (Event::Delta { .. }, SyncState::Unsynced) => Applied::Ignored,
-            (Event::Delta { seq, side, px, qty }, SyncState::Synced { last_seq }) => {
-                if *seq <= last_seq {
-                    Applied::Ignored
-                } else if *seq == last_seq + 1 {
-                    self.book.set(*side, *px, *qty);
-                    self.state = SyncState::Synced { last_seq: *seq };
-                    Applied::Updated
-                } else {
-                    self.book = Book::default();
-                    self.state = SyncState::Unsynced;
-                    self.gaps += 1;
-                    Applied::Gap {
-                        expected: last_seq + 1,
-                        got: *seq,
+            Event::Delta {
+                first,
+                last,
+                changes,
+            } => {
+                let applied = match self.state {
+                    SyncState::Unsynced => return Applied::Unchanged,
+                    SyncState::Synced { applied } => applied,
+                };
+                match applied {
+                    Some(a) if *last <= a => Applied::Unchanged,
+                    Some(a) if *first <= a + 1 => {
+                        for c in changes {
+                            self.book.set(c.side, c.px, c.qty);
+                        }
+                        self.state = SyncState::Synced {
+                            applied: Some(*last),
+                        };
+                        Applied::Updated
+                    }
+                    _ => {
+                        self.book = Book::default();
+                        self.state = SyncState::Unsynced;
+                        self.gaps += 1;
+                        Applied::Gap {
+                            expected: applied.map(|a| a + 1),
+                            got: *first,
+                        }
                     }
                 }
             }
@@ -204,65 +260,119 @@ impl Feed {
 mod tests {
     use super::*;
 
-    fn snap(seq: Seq) -> Event {
+    fn snap(seq: Option<Seq>) -> Event {
         Event::Snapshot {
             seq,
+            depth: None,
             bids: vec![(99, 5), (98, 7)],
             asks: vec![(101, 3), (102, 4)],
         }
     }
 
-    fn delta(seq: Seq, side: Side, px: Px, qty: Qty) -> Event {
-        Event::Delta { seq, side, px, qty }
+    fn delta(first: Seq, last: Seq, side: Side, px: Px, qty: Qty) -> Event {
+        Event::Delta {
+            first,
+            last,
+            changes: vec![Change { side, px, qty }],
+        }
     }
 
     #[test]
     fn starts_unsynced_and_ignores_deltas() {
         let mut f = Feed::new();
         assert_eq!(f.state(), SyncState::Unsynced);
-        assert_eq!(f.apply(&delta(1, Side::Bid, 99, 1)), Applied::Ignored);
+        assert_eq!(f.apply(&delta(1, 1, Side::Bid, 99, 1)), Applied::Unchanged);
         assert!(f.book().is_none());
     }
 
     #[test]
     fn snapshot_then_in_order_deltas() {
         let mut f = Feed::new();
-        f.apply(&snap(10));
+        f.apply(&snap(Some(10)));
         assert_eq!(f.book().unwrap().best_bid(), Some((99, 5)));
-        assert_eq!(f.apply(&delta(11, Side::Bid, 100, 2)), Applied::Updated);
-        assert_eq!(f.apply(&delta(12, Side::Ask, 101, 0)), Applied::Updated);
+        assert_eq!(f.apply(&delta(11, 11, Side::Bid, 100, 2)), Applied::Updated);
+        assert_eq!(f.apply(&delta(12, 12, Side::Ask, 101, 0)), Applied::Updated);
         let b = f.book().unwrap();
         assert_eq!(b.best_bid(), Some((100, 2)));
         assert_eq!(b.best_ask(), Some((102, 4)));
-        assert_eq!(f.state(), SyncState::Synced { last_seq: 12 });
+        assert_eq!(f.state(), SyncState::Synced { applied: Some(12) });
     }
 
     #[test]
     fn stale_deltas_after_snapshot_are_ignored() {
         let mut f = Feed::new();
-        f.apply(&snap(10));
-        assert_eq!(f.apply(&delta(9, Side::Bid, 99, 1)), Applied::Ignored);
-        assert_eq!(f.apply(&delta(10, Side::Bid, 99, 1)), Applied::Ignored);
+        f.apply(&snap(Some(10)));
+        assert_eq!(f.apply(&delta(8, 9, Side::Bid, 99, 1)), Applied::Unchanged);
+        assert_eq!(
+            f.apply(&delta(10, 10, Side::Bid, 99, 1)),
+            Applied::Unchanged
+        );
         assert_eq!(f.book().unwrap().qty_at(Side::Bid, 99), 5);
+    }
+
+    #[test]
+    fn range_delta_straddling_the_snapshot_is_applied() {
+        // Binance-style: the first delta after a snapshot at 10 may cover 8..=12.
+        let mut f = Feed::new();
+        f.apply(&snap(Some(10)));
+        assert_eq!(f.apply(&delta(8, 12, Side::Bid, 99, 1)), Applied::Updated);
+        assert_eq!(f.apply(&delta(13, 15, Side::Bid, 99, 2)), Applied::Updated);
+        assert_eq!(f.state(), SyncState::Synced { applied: Some(15) });
     }
 
     #[test]
     fn gap_drops_book_until_next_snapshot() {
         let mut f = Feed::new();
-        f.apply(&snap(10));
+        f.apply(&snap(Some(10)));
         assert_eq!(
-            f.apply(&delta(12, Side::Bid, 99, 1)),
+            f.apply(&delta(12, 12, Side::Bid, 99, 1)),
             Applied::Gap {
-                expected: 11,
+                expected: Some(11),
                 got: 12
             }
         );
         assert_eq!(f.state(), SyncState::Unsynced);
         assert!(f.book().is_none());
         assert_eq!(f.gaps(), 1);
-        assert_eq!(f.apply(&delta(13, Side::Bid, 99, 1)), Applied::Ignored);
-        f.apply(&snap(20));
-        assert_eq!(f.apply(&delta(21, Side::Bid, 99, 1)), Applied::Updated);
+        assert_eq!(
+            f.apply(&delta(13, 13, Side::Bid, 99, 1)),
+            Applied::Unchanged
+        );
+        f.apply(&snap(Some(20)));
+        assert_eq!(f.apply(&delta(21, 21, Side::Bid, 99, 1)), Applied::Updated);
         assert_eq!(f.book().unwrap().best_bid(), Some((99, 1)));
+    }
+
+    #[test]
+    fn unsequenced_snapshots_sync_but_reject_deltas() {
+        let mut f = Feed::new();
+        f.apply(&snap(None));
+        assert_eq!(f.state(), SyncState::Synced { applied: None });
+        assert_eq!(
+            f.apply(&delta(5, 5, Side::Bid, 99, 1)),
+            Applied::Gap {
+                expected: None,
+                got: 5
+            }
+        );
+    }
+
+    #[test]
+    fn partial_depth_is_recorded_and_trades_change_nothing() {
+        let mut f = Feed::new();
+        f.apply(&Event::Snapshot {
+            seq: None,
+            depth: Some(1),
+            bids: vec![(99, 5)],
+            asks: vec![(101, 3)],
+        });
+        assert_eq!(f.book().unwrap().depth(), Some(1));
+        let t = Event::Trade {
+            px: 101,
+            qty: 1,
+            taker: Some(Side::Bid),
+        };
+        assert_eq!(f.apply(&t), Applied::Unchanged);
+        assert_eq!(f.book().unwrap().best_ask(), Some((101, 3)));
     }
 }

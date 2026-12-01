@@ -1,0 +1,17 @@
+[package]
+name = "event-log"
+description = "Venue-neutral market-data event files (JSON Lines) for deterministic replay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+book-feed = { path = "../book-feed" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

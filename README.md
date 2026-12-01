@@ -29,6 +29,7 @@ Details: [docs/PLAN.md](docs/PLAN.md).
 | Crate | What it is |
 |---|---|
 | [`book-feed`](crates/book-feed) | Order book with explicit sync states, sequence-gap detection and resync |
+| [`event-log`](crates/event-log) | Venue-neutral event files (JSON Lines) for deterministic replay: [docs/EVENT-FORMAT.md](docs/EVENT-FORMAT.md) |
 | [`matching-sim`](crates/matching-sim) | Simulated exchange: replay plus the queue model (step 1, in progress) |
 
 ## Scope

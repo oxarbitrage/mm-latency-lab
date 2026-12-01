@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/book-feed", "crates/matching-sim"]
+members = ["crates/book-feed", "crates/event-log", "crates/matching-sim"]
 
 [workspace.package]
 version = "0.0.1"

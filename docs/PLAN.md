@@ -5,22 +5,24 @@
 **Goal:** given a recorded day of one market, replay it deterministically through a simulated
 exchange that accepts our orders and fills them under a pessimistic queue model.
 
-### 1a. `book-feed` (started)
-- Event types: `Snapshot`, `Delta` (with a sequence number), `Trade`.
+### 1a. `book-feed` (done)
+- Event types: `Snapshot` (sequence optional, depth optional), `Delta` (a sequence range, batched
+  level changes), `Trade` (taker side optional).
 - `Book`: price levels per side, best bid/ask, depth.
 - `Feed` state machine:
   - starts `Unsynced`; a `Snapshot` makes it `Synced`;
-  - a `Delta` whose sequence is not exactly `last + 1` is a gap: the feed goes `Unsynced`, drops the
-    book, and waits for the next snapshot;
-  - deltas older than the snapshot are ignored (normal after a resync);
+  - a `Delta` covering `first..=last` applies if `first <= applied + 1 <= last`, is stale if
+    `last <= applied`, and is otherwise a gap: the feed goes `Unsynced`, drops the book, and waits for
+    the next snapshot;
   - while `Unsynced`, consumers must not quote. The simulator counts time spent unsynced.
 - Tests use recorded fixtures and hand-written sequences only, never the network.
 
-### 1b. Event file format
-- One normalised, venue-neutral format (JSON Lines first; a binary format later if replay speed needs
-  it): `{ts_ns, kind, seq, side, px, qty}`.
+### 1b. Event file format (done)
+- `event-log` crate; spec in [EVENT-FORMAT.md](EVENT-FORMAT.md). JSON Lines, one market per file,
+  integer ticks and lots, two clocks (local receive time `t` drives replay; venue time `et` optional).
+- A binary format comes later only if replay speed needs it.
 - Converters from a recorder's own format live with the recorder, not here. Fixtures in this repo are
-  short captures from public venues, or synthetic.
+  short captures from public venues, or synthetic (`fixtures/synthetic-gap.jsonl`).
 
 ### 1c. `matching-sim`
 - Replays events in timestamp order; our orders enter the same clock.
