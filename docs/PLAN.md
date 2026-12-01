@@ -28,18 +28,24 @@ exchange that accepts our orders and fills them under a pessimistic queue model.
 - Converters from a recorder's own format live with the recorder, not here. Fixtures in this repo are
   short captures from public venues, or synthetic (`fixtures/synthetic-*.jsonl`).
 
-### 1c. `matching-sim`
-- Replays events in timestamp order; our orders enter the same clock.
-- **Pessimistic queue:** an order joins behind all displayed size at its price; it fills only on
-  trades strictly through its price (and optionally at its price once the queue ahead is consumed,
-  reported separately as the optimistic bound).
-- Maker/taker fees per venue tier, as configuration.
-- Output per run: fills, markouts at fixed horizons, inventory and P&L.
+### 1c. `matching-sim` (done)
+- Replays events on the receive-time clock; after each event the strategy sees the book and returns
+  places/cancels, which reach the venue `order_latency_ns` later. Post-only: an order that would cross on
+  arrival is rejected. Our orders don't change the recorded book (no market impact).
+- **Two fill models, run side by side:**
+  - *Pessimistic* (the verdict model): fill only on trades strictly through our price.
+  - *Queue* (order-level data): on arrival we queue behind exactly the orders resting at our price; a trade
+    at our price fills us once its maker isn't one of them. A removed ahead order keeps blocking for a grace
+    window (100 ms), because venues report a fill's delete and its trade on unordered channels.
+- Maker fee in bps as configuration. Output: fills, inventory, cash, P&L at the last mid, markouts at 1 s /
+  10 s / 60 s. The mid counts only on an uncrossed book.
+- Baseline: `cargo run --release -p matching-sim --example fixed_spread -- [--join] FILE...` (a fixed-spread
+  quoter; runs both models in one pass; a day of BTC/EUR order-level data takes ~5 s).
 
-### Done when
-- A full recorded day replays deterministically (same input, same output).
-- A trivial fixed-spread quoter runs against it and produces fills, markouts and P&L.
-- Gap and resync behaviour is covered by tests.
+### Done when (met 2026-12-01)
+- A full recorded day replays deterministically (same input, same output). ✅
+- A trivial fixed-spread quoter runs against it and produces fills, markouts and P&L. ✅
+- Gap and resync behaviour is covered by tests. ✅
 
 ## Step 2: market-making bot
 Avellaneda–Stoikov with inventory skew; GLFT later. Reports fill rate, markouts, adverse selection,

@@ -9,6 +9,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+book-feed = { path = "../book-feed" }
+
+[dev-dependencies]
+event-log = { path = "../event-log" }
 
 [lints]
 workspace = true
