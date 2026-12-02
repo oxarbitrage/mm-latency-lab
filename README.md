@@ -6,7 +6,7 @@ A localhost lab: recorded order books are replayed into a simulated exchange, a 
 quotes against it, and `tc netem` adds delay, jitter and loss between them. Sweeping the latency
 gives the main result, a **P&L-vs-latency curve** for a given strategy and venue.
 
-> Status: steps 1–2 done; step 3a (in-process latency sweep) done, first results in [docs/RESULTS.md](docs/RESULTS.md); step 3b (`tc netem`) not built.
+> Status: steps 1–2 done; step 3a (in-process latency sweep) done, first results in [docs/RESULTS.md](docs/RESULTS.md); step 3b (`tc netem`) not built; step 4a (competing agents) done.
 
 ## Plan
 

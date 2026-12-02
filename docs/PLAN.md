@@ -80,6 +80,19 @@ day), which limits it to short windows.
 Agent-based market makers with different latencies and quoting rules; injected spikes, gaps and toxic
 flow. Target result: "1 ms faster than competitor X takes Y % of the fills".
 
+### 4a. Competing agents on one venue (done)
+- `Sim::with_agents`: several strategies, each with its own `Latency`, on the same simulated venue.
+  A trade's quantity goes to the simulated orders in price priority, then in order of arrival at the
+  venue, after the recorded orders ahead of them (Queue model). An order that would cross another
+  agent's resting order is rejected.
+- Agents see the recorded book, not each other's orders, and the recorded participants don't react to
+  them (no market impact).
+- `sweep run --field SPEC@MS`: our strategy at each swept latency against a fixed field of competitors.
+
+### 4b. Later
+Agents that see each other's quotes (a joint book of recorded and simulated orders), quoting rules
+that react to competitors, and injected spikes, gaps and toxic flow.
+
 ## Step 5 (optional): speed work
 Only where step 3's curve shows speed matters: CPU governor, core pinning, IRQ affinity, busy-poll,
 AF_XDP (generic mode on veth).

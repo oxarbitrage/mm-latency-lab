@@ -7,20 +7,26 @@
 //! # one row per (day, strategy, model, latency) to --csv, and a summary across days
 //! cargo run --release -p mm-bot --example sweep -- run \
 //!     --sigma2 S --k K --size 0.01 --q-max 5 --requote-ticks 25 --tau 30 \
-//!     --lat-ms 0,0.1,1,10 --strategy as:1e-4 --strategy join [--threads 10] [--csv out.csv] DAY_FILE...
+//!     --lat-ms 0,0.1,1,10 --strategy as:1e-4 --strategy join [--threads 10] [--csv out.csv] \
+//!     [--field join@1 ...] DAY_FILE...
 //! ```
 //!
 //! Latency is one-way and symmetric: the bot sees market data and fills `L` after the
 //! venue, and its orders reach the venue `L` after it sends them (round trip `2L`).
 //! Replays run on the venue's clock (`event_log::VenueClock`, 2 s re-ordering window).
 //! Each day is an independent run that starts flat.
+//!
+//! `--field SPEC@MS` (repeatable) adds simulated competitors (step 4): every run then has
+//! our strategy at latency `L` plus each field agent at its own fixed latency, all on the
+//! same venue (`Sim::with_agents`). Our rows are labelled `SPEC+FIELD`; each field agent
+//! also gets rows, labelled `field:SPEC@MS`, keyed by *our* latency.
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use book_feed::Book;
 use event_log::VenueClock;
-use matching_sim::{Action, Config, Fill, FillModel, OpenOrder, Sim, Strategy};
+use matching_sim::{Action, Config, Fill, FillModel, Latency, OpenOrder, Report, Sim, Strategy};
 use mm_bot::{AsParams, AvellanedaStoikov, Calibrator, FixedSpread};
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -57,6 +63,7 @@ struct Opts {
     strategies: Vec<String>,
     threads: usize,
     csv: Option<String>,
+    field: Vec<(String, f64)>,
     files: Vec<String>,
 }
 
@@ -150,6 +157,49 @@ struct Row {
     late: u64,
 }
 
+fn ms_to_ns(ms: f64) -> u64 {
+    (ms * 1e6).round() as u64
+}
+
+fn row(
+    day: &str,
+    strategy: String,
+    lat_ms: f64,
+    hours: f64,
+    late: u64,
+    cfg: &Config,
+    r: &Report,
+) -> Row {
+    let vol = r.volume(cfg);
+    Row {
+        day: day.to_string(),
+        strategy,
+        model: cfg.model,
+        lat_ms,
+        hours,
+        placed: r.placed,
+        rejected: r.rejected,
+        cancels: r.cancels,
+        fills: r.fills.len(),
+        volume: vol,
+        pnl: r.pnl(cfg),
+        max_inv: r.max_abs_inventory as f64 * cfg.lot,
+        mean_inv: r.mean_abs_inventory(cfg),
+        markouts_bps: r
+            .markouts
+            .iter()
+            .map(|(_, n, s)| {
+                if *n > 0 && vol > 0.0 {
+                    s / vol * 1e4
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect(),
+        late,
+    }
+}
+
 fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
     let (h, mut recs) = venue_records(file)?;
     let (tick, lot): (f64, f64) = (h.tick.parse()?, h.lot.parse()?);
@@ -163,7 +213,7 @@ fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
     for spec in &o.strategies {
         for model in [FillModel::Pessimistic, FillModel::Queue] {
             for &lat in &o.lats {
-                let ns = (lat * 1e6).round() as u64;
+                let ns = ms_to_ns(lat);
                 let cfg = Config {
                     model,
                     order_latency_ns: ns,
@@ -172,8 +222,19 @@ fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
                     lot,
                     ..Config::default()
                 };
-                let bot = make_bot(spec, o, lot)?;
-                sims.push((spec.clone(), lat, cfg.clone(), Sim::new(cfg, bot)));
+                let mut agents = vec![(Latency::symmetric(ns), make_bot(spec, o, lot)?)];
+                for (fspec, flat) in &o.field {
+                    agents.push((
+                        Latency::symmetric(ms_to_ns(*flat)),
+                        make_bot(fspec, o, lot)?,
+                    ));
+                }
+                sims.push((
+                    spec.clone(),
+                    lat,
+                    cfg.clone(),
+                    Sim::with_agents(cfg, agents),
+                ));
             }
         }
     }
@@ -188,37 +249,27 @@ fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
     }
     let hours = (last - first.unwrap_or(last)) as f64 / 3.6e12;
     let late = recs.late();
+    let field: Vec<String> = o.field.iter().map(|(f, l)| format!("{f}@{l}")).collect();
     let mut rows = Vec::new();
     for (spec, lat, cfg, sim) in sims {
-        let r = sim.finish();
-        let vol = r.volume(&cfg);
-        rows.push(Row {
-            day: day.clone(),
-            strategy: spec,
-            model: cfg.model,
-            lat_ms: lat,
-            hours,
-            placed: r.placed,
-            rejected: r.rejected,
-            cancels: r.cancels,
-            fills: r.fills.len(),
-            volume: vol,
-            pnl: r.pnl(&cfg),
-            max_inv: r.max_abs_inventory as f64 * lot,
-            mean_inv: r.mean_abs_inventory(&cfg),
-            markouts_bps: r
-                .markouts
-                .iter()
-                .map(|(_, n, s)| {
-                    if *n > 0 && vol > 0.0 {
-                        s / vol * 1e4
-                    } else {
-                        f64::NAN
-                    }
-                })
-                .collect(),
-            late,
-        });
+        let reports = sim.finish_all();
+        let ours = if field.is_empty() {
+            spec
+        } else {
+            format!("{spec}+{}", field.join("+"))
+        };
+        rows.push(row(&day, ours, lat, hours, late, &cfg, &reports[0]));
+        for (name, r) in field.iter().zip(&reports[1..]) {
+            rows.push(row(
+                &day,
+                format!("field:{name}"),
+                lat,
+                hours,
+                late,
+                &cfg,
+                r,
+            ));
+        }
     }
     Ok(rows)
 }
@@ -235,6 +286,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Res<Opts> {
         strategies: Vec::new(),
         threads: 8,
         csv: None,
+        field: Vec::new(),
         files: Vec::new(),
     };
     while let Some(a) = args.next() {
@@ -250,6 +302,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Res<Opts> {
             "--strategy" => o.strategies.push(v()?),
             "--threads" => o.threads = v()?.parse()?,
             "--csv" => o.csv = Some(v()?),
+            "--field" => {
+                let f = v()?;
+                let (spec, ms) = f.rsplit_once('@').ok_or("--field needs SPEC@MS")?;
+                o.field.push((spec.to_string(), ms.parse()?));
+            }
             _ => o.files.push(a),
         }
     }

@@ -82,7 +82,73 @@ does not depend on the fill model.
 - Fixed size and inventory limit; no fee tiers or rebates in the P&L (fees are compared afterwards).
 - The network path is modelled as a fixed delay. Jitter, loss and kernel queuing are step 3b (`tc netem`), not built.
 
-## Reproduce
+# Step 3a on four more books (2026-12-01)
+
+**Question:** is the BTC/EUR curve specific to that book? The same protocol was run on Bitstamp's ETH/EUR, SOL/EUR,
+XRP/EUR and EUR/USD order-level recordings for the same days. Each book was calibrated on 11-08/09, its γ chosen on
+those days from {1e-2 … 1e-8} by the same rule, then frozen and swept on the 13 held-out days. Order size is about
+€680 a side (as for BTC), and the requote threshold is 1 tick.
+
+Change in the `join` strategy's 1 s markout compared with 1 ms (bp, Pessimistic model, paired over 13 days):
+
+| L (ms) | BTC/EUR | ETH/EUR | SOL/EUR | XRP/EUR | EUR/USD |
+|---:|---:|---:|---:|---:|---:|
+| 5 | −0.18 ± 0.03 | −0.51 ± 0.17 | −0.27 ± 0.11 | −0.39 ± 0.10 | −0.01 ± 0.01 |
+| 10 | −0.37 ± 0.08 | −0.83 ± 0.15 | −0.54 ± 0.13 | −0.59 ± 0.13 | −0.03 ± 0.02 |
+| 25 | −0.68 ± 0.13 | −1.19 ± 0.17 | −0.94 ± 0.13 | −0.82 ± 0.11 | −0.06 ± 0.04 |
+| 50 | −0.74 ± 0.10 | −1.15 ± 0.20 | −1.05 ± 0.16 | −0.88 ± 0.15 | −0.08 ± 0.04 |
+| 100 | −0.84 ± 0.10 | −1.00 ± 0.22 | −1.03 ± 0.14 | −0.89 ± 0.14 | −0.13 ± 0.05 |
+| 1 s markout at 1 ms | −0.56 | −1.44 | −2.14 | −2.18 | +0.42 |
+
+- **The curve holds on every crypto book.** Adverse selection grows from about 5 ms, by 0.7–1.2 bp at 25 ms, and
+  then flattens: most of the cost is in the first 25 ms. The AS strategy shows the same shape with wider errors
+  (it fills far less often).
+- **EUR/USD is the control, and it is nearly flat** (−0.13 bp at 100 ms). A slow FX book, with few informed
+  takers, doesn't punish latency.
+- **No book has an edge that pays fees.** The best gross results are ETH/EUR `join` at 1 ms (+1.9 bp, P&L
+  +11 ± 20 €/day, not distinguishable from zero) and EUR/USD AS (+0.9 bp, +4.9 ± 4.2 $/day). Both are far below
+  Bitstamp's maker fee at any public tier. SOL/EUR and XRP/EUR lose 3–10 bp gross.
+- EUR/USD's selected γ (1e-2) is at the edge of the grid; the other books' choices are inside it.
+- Data quality: the stale-order repair removed 151–391 orders per book over the 15 days, and none of them
+  reappeared in a later venue snapshot.
+
+# Step 4a: one competitor or two (2026-12-01)
+
+**Question:** when another market maker quotes the same way, how much of the shared flow does each one get, by
+latency?
+
+**Setup:** the same 13 held-out BTC/EUR days. Our `join` at latency L ∈ {1, 5, 10, 25, 50, 100} ms against a field
+of identical `join` agents at fixed latencies, on one simulated venue (`sweep run --field`). Fills go in price
+priority, then in arrival order. Simultaneous arrivals from different agents are ordered pseudo-randomly (a fair
+coin per instant). "Share" is our fills ÷ all simulated fills, the mean over days ± SE.
+
+| Our L (ms) | vs `join@1`: share (Queue) | (Pessimistic) | vs `join@25`: share (Queue) | (Pessimistic) | vs both: share (Queue) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | **50.5 ± 0.3 %** | 50.6 ± 0.3 % | 54.0 ± 0.7 % | 47.9 ± 0.8 % | 33.9 ± 0.4 % |
+| 5 | 37.6 ± 1.0 % | 42.5 ± 0.7 % | 56.4 ± 0.7 % | 51.4 ± 0.8 % | 26.3 ± 0.9 % |
+| 10 | 40.9 ± 0.8 % | 46.6 ± 0.9 % | 58.7 ± 0.7 % | 54.8 ± 0.7 % | 29.4 ± 0.6 % |
+| 25 | 46.0 ± 0.7 % | 52.0 ± 0.8 % | **49.5 ± 0.4 %** | 49.3 ± 0.3 % | 28.6 ± 0.3 % |
+| 50 | 49.2 ± 0.6 % | 55.5 ± 1.1 % | 41.0 ± 0.5 % | 43.9 ± 0.8 % | 28.4 ± 0.6 % |
+| 100 | 51.3 ± 0.7 % | 58.3 ± 1.2 % | 44.7 ± 0.6 % | 48.5 ± 0.9 % | 32.7 ± 0.9 % |
+
+- **Equal speed splits the flow evenly** (50.5 % at 1 ms vs 1 ms; 49.5 % at 25 ms vs 25 ms), which checks the
+  tie rule.
+- **Being slower than a fast competitor costs queue fills.** At 5 ms against a 1 ms competitor our share of the
+  Queue model's fills drops to 38 %, and our fill count falls from 929 alone to 532 a day. Against a 25 ms
+  competitor, being 15–24 ms faster gets 54–59 %.
+- **Share is not monotonic, and the fills a slow agent gets back are worse ones.** From 10 ms on, our share
+  climbs back toward 50 % and above. The faster agent has cancelled its stale quote and ours hasn't, so ours is
+  the one left to be traded through. These fills have the worst markouts in the study (−1.3 to −1.4 bp at 1 s).
+  Share counts fills, not their quality.
+- **Our P&L does not get worse with a competitor present** (paired differences are within ~2 SE of zero, mostly
+  positive). This strategy has negative edge, so fills the competitor takes are losses we don't make. With
+  a losing quoter, P&L is the wrong measure of competition; fill share and markout are the right ones.
+
+Caveats specific to 4a: the agents are identical and don't see each other's quotes (each sees the recorded book
+only), so nobody improves the touch or backs off when crowded. The recorded participants don't react to any
+simulated agent. These are the limits of a replay; step 4b would need a joint book.
+
+# Reproduce
 
 ```sh
 cargo build --release -p mm-bot --examples
@@ -92,6 +158,8 @@ $B run --sigma2 342136.7063 --k 0.000986 \
   --lat-ms 0,0.1,0.5,1,2,5,10,25,50,100 \
   --strategy as:1e-4 --strategy as:1e-6 --strategy join \
   --threads 13 --csv sweep.csv <held-out days>.jsonl.gz
+# step 4a: add a field of competitors
+$B run ... --lat-ms 1,5,10,25,50,100 --strategy join --field join@1 [--field join@25] <held-out days>.jsonl.gz
 ```
 
 The input files are event-format v2 files; any order-level feed converted to that format will work.

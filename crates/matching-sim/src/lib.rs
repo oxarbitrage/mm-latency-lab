@@ -10,6 +10,9 @@
 //! are counterfactual. Simplification: the strategy's list of open orders is the venue's
 //! current one (acks are not delayed).
 //!
+//! Several strategies can compete on one venue ([`Sim::with_agents`]), each with its own
+//! [`Latency`]: see [`Sim`] for how they share fills.
+//!
 //! Two fill models ([`FillModel`]):
 //!
 //! - **Pessimistic** (the research verdict's model): an order fills only on a trade
@@ -24,7 +27,8 @@
 //!
 //! Orders are post-only: one that would cross the book on arrival is rejected.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use book_feed::{Book, Event, Feed, OrderEvent, OrderId, Px, Qty, Side};
 
@@ -191,13 +195,35 @@ impl Report {
     }
 }
 
+/// One agent's network delays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Latency {
+    /// Strategy → venue delay for places and cancels, ns.
+    pub order_ns: u64,
+    /// Venue → strategy delay for market data and fills, ns.
+    pub feed_ns: u64,
+}
+
+impl Latency {
+    /// The same one-way delay in both directions (round trip `2 · ns`).
+    pub fn symmetric(ns: u64) -> Self {
+        Self {
+            order_ns: ns,
+            feed_ns: ns,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Ours {
+    agent: usize,
     id: OurId,
     side: Side,
     px: Px,
     left: Qty,
     live: bool,
+    /// Venue arrival order, for time priority among simulated orders.
+    arrived: u64,
     cancelling: bool,
     ahead: HashSet<OrderId>,
     removed_ahead: HashMap<OrderId, u64>,
@@ -209,26 +235,44 @@ enum ViewItem {
     Fill(Fill),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Pending {
     arrive: u64,
-    action: Action,
+    /// Breaks ties between agents arriving at the same instant (pseudo-random, fixed per
+    /// instant and agent); one agent's own orders keep their send order.
+    tie: u64,
+    seq: u64,
     id: OurId,
+    cancel: bool,
+}
+
+struct Agent<S> {
+    lat: Latency,
+    strategy: S,
+    view: Feed,
+    view_queue: VecDeque<(u64, ViewItem)>,
+    markout_queue: Vec<VecDeque<(u64, Side, Px, Qty)>>,
+    report: Report,
 }
 
 /// The simulator. Feed it records in time order with [`Sim::step`], then take the
-/// [`Report`] with [`Sim::finish`].
+/// [`Report`] with [`Sim::finish`] (or one per agent with [`Sim::finish_all`]).
+///
+/// With several agents ([`Sim::with_agents`]) all their orders rest on the same simulated
+/// venue: a trade's quantity goes to them in price priority, then in order of arrival at
+/// the venue, so a faster agent that reaches a price first is filled first. Agents see
+/// the recorded book only, not each other's orders, and an order that would cross another
+/// agent's resting order is rejected like one that would cross the book. (An agent's own
+/// orders are not checked against each other, as in the single-agent simulator.)
 pub struct Sim<S> {
     cfg: Config,
     feed: Feed,
-    view: Feed,
-    view_queue: VecDeque<(u64, ViewItem)>,
-    strategy: S,
+    agents: Vec<Agent<S>>,
     next_id: OurId,
+    seq: u64,
+    arrivals: u64,
     orders: Vec<Ours>,
-    pending: VecDeque<Pending>,
-    markout_queue: Vec<VecDeque<(u64, Side, Px, Qty)>>,
-    report: Report,
+    pending: BinaryHeap<Reverse<Pending>>,
 }
 
 /// The mid, ticks, only for a synced, uncrossed book: a crossed book (a taker order
@@ -254,43 +298,70 @@ fn crosses(our: Side, our_px: Px, px: Px, taker: Option<Side>) -> (bool, bool) {
 }
 
 impl<S: Strategy> Sim<S> {
-    /// A new simulator.
+    /// A simulator with one strategy, using [`Config::order_latency_ns`] and
+    /// [`Config::feed_latency_ns`].
     pub fn new(cfg: Config, strategy: S) -> Self {
-        let report = Report {
-            markouts: cfg.markout_ns.iter().map(|h| (*h, 0, 0.0)).collect(),
-            ..Report::default()
+        let lat = Latency {
+            order_ns: cfg.order_latency_ns,
+            feed_ns: cfg.feed_latency_ns,
         };
+        Self::with_agents(cfg, vec![(lat, strategy)])
+    }
+
+    /// A simulator with several strategies competing on the same venue, each with its
+    /// own latency. Reports come back in the same order.
+    pub fn with_agents(cfg: Config, agents: Vec<(Latency, S)>) -> Self {
+        let agents = agents
+            .into_iter()
+            .map(|(lat, strategy)| Agent {
+                lat,
+                strategy,
+                view: Feed::new(),
+                view_queue: VecDeque::new(),
+                markout_queue: vec![VecDeque::new(); cfg.markout_ns.len()],
+                report: Report {
+                    markouts: cfg.markout_ns.iter().map(|h| (*h, 0, 0.0)).collect(),
+                    ..Report::default()
+                },
+            })
+            .collect();
         Self {
-            markout_queue: vec![VecDeque::new(); cfg.markout_ns.len()],
             cfg,
             feed: Feed::new(),
-            view: Feed::new(),
-            view_queue: VecDeque::new(),
-            strategy,
+            agents,
             next_id: 1,
+            seq: 0,
+            arrivals: 0,
             orders: Vec::new(),
-            pending: VecDeque::new(),
-            report,
+            pending: BinaryHeap::new(),
         }
     }
 
-    /// The strategy, e.g. to read its state after a run.
+    /// The first agent's strategy, e.g. to read its state after a run.
     pub fn strategy(&self) -> &S {
-        &self.strategy
+        &self.agents[0].strategy
+    }
+
+    /// Agent `i`'s strategy.
+    pub fn agent_strategy(&self, i: usize) -> &S {
+        &self.agents[i].strategy
     }
 
     /// Replay one record at time `t` (non-decreasing): first everything scheduled up to
-    /// `t` (our orders reaching the venue, market data and fills reaching the strategy),
-    /// then the venue applies the event and fills our orders.
+    /// `t` (orders reaching the venue, market data and fills reaching the strategies),
+    /// then the venue applies the event and fills the simulated orders.
     pub fn step(&mut self, t: u64, event: &Event) {
-        self.report.events += 1;
         self.advance(t);
-        match self.report.span {
-            None => self.report.span = Some((t, t)),
-            Some((a, last)) => {
-                self.report.abs_inventory_ns +=
-                    self.report.inventory.unsigned_abs() as f64 * t.saturating_sub(last) as f64;
-                self.report.span = Some((a, t.max(last)));
+        for a in &mut self.agents {
+            let r = &mut a.report;
+            r.events += 1;
+            match r.span {
+                None => r.span = Some((t, t)),
+                Some((first, last)) => {
+                    r.abs_inventory_ns +=
+                        r.inventory.unsigned_abs() as f64 * t.saturating_sub(last) as f64;
+                    r.span = Some((first, t.max(last)));
+                }
             }
         }
         match event {
@@ -306,128 +377,167 @@ impl<S: Strategy> Sim<S> {
         }
         self.feed.apply(event);
         let m = mid(self.feed.book());
-        if m.is_some() {
-            self.report.last_mid = m;
+        for a in &mut self.agents {
+            if m.is_some() {
+                a.report.last_mid = m;
+            }
+            settle_markouts(&self.cfg, a, t, m);
+            a.view_queue
+                .push_back((t + a.lat.feed_ns, ViewItem::Market(event.clone())));
         }
-        self.settle_markouts(t, m);
-        self.view_queue.push_back((
-            t + self.cfg.feed_latency_ns,
-            ViewItem::Market(event.clone()),
-        ));
     }
 
-    /// Process, in time order, our orders reaching the venue and market data / fills
-    /// reaching the strategy, up to and including `t`. On a tie the venue side goes first.
+    /// Process, in time order, orders reaching the venue and market data / fills reaching
+    /// the strategies, up to and including `t`. On a tie the venue goes first, then the
+    /// agents in order.
     fn advance(&mut self, t: u64) {
         loop {
-            let venue = self.pending.front().map(|p| p.arrive).filter(|a| *a <= t);
-            let view = self.view_queue.front().map(|v| v.0).filter(|a| *a <= t);
+            let venue = self.pending.peek().map(|p| p.0.arrive).filter(|a| *a <= t);
+            let view = self
+                .agents
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| a.view_queue.front().map(|v| (v.0, i)))
+                .filter(|(at, _)| *at <= t)
+                .min();
             match (venue, view) {
-                (Some(a), Some(v)) if a <= v => self.deliver_one(),
+                (Some(a), Some((v, _))) if a <= v => self.deliver_one(),
                 (Some(_), None) => self.deliver_one(),
-                (_, Some(v)) => {
-                    let (_, item) = self.view_queue.pop_front().expect("checked");
-                    match item {
-                        ViewItem::Fill(f) => self.strategy.on_fill(&f),
-                        ViewItem::Market(e) => {
-                            self.view.apply(&e);
-                            let orders: Vec<OpenOrder> = self
-                                .orders
-                                .iter()
-                                .map(|o| OpenOrder {
-                                    id: o.id,
-                                    side: o.side,
-                                    px: o.px,
-                                    left: o.left,
-                                    live: o.live,
-                                    cancelling: o.cancelling,
-                                })
-                                .collect();
-                            let actions = self.strategy.on_market(v, self.view.book(), &orders);
-                            for action in actions {
-                                self.send(v, action);
-                            }
-                        }
-                    }
-                }
+                (_, Some((v, i))) => self.view_one(i, v),
                 (None, None) => break,
             }
         }
     }
 
+    fn view_one(&mut self, i: usize, v: u64) {
+        let (_, item) = self.agents[i].view_queue.pop_front().expect("checked");
+        match item {
+            ViewItem::Fill(f) => self.agents[i].strategy.on_fill(&f),
+            ViewItem::Market(e) => {
+                let a = &mut self.agents[i];
+                a.view.apply(&e);
+                let orders: Vec<OpenOrder> = self
+                    .orders
+                    .iter()
+                    .filter(|o| o.agent == i)
+                    .map(|o| OpenOrder {
+                        id: o.id,
+                        side: o.side,
+                        px: o.px,
+                        left: o.left,
+                        live: o.live,
+                        cancelling: o.cancelling,
+                    })
+                    .collect();
+                let actions = a.strategy.on_market(v, a.view.book(), &orders);
+                for action in actions {
+                    self.send(i, v, action);
+                }
+            }
+        }
+    }
+
     /// Deliver everything still scheduled (in-flight orders, market data and fills not
-    /// yet seen by the strategy).
+    /// yet seen by the strategies).
     pub fn drain(&mut self) {
         self.advance(u64::MAX);
     }
 
-    /// End the run and return the report.
-    pub fn finish(mut self) -> Report {
-        self.drain();
-        self.report
+    /// End the run and return the first agent's report.
+    pub fn finish(self) -> Report {
+        self.finish_all().swap_remove(0)
     }
 
-    fn send(&mut self, t: u64, action: Action) {
-        let id = match action {
+    /// End the run and return every agent's report, in agent order.
+    pub fn finish_all(mut self) -> Vec<Report> {
+        self.drain();
+        self.agents.into_iter().map(|a| a.report).collect()
+    }
+
+    fn send(&mut self, agent: usize, t: u64, action: Action) {
+        let (id, cancel) = match action {
             Action::Place { side, px, qty } => {
                 let id = self.next_id;
                 self.next_id += 1;
-                self.report.placed += 1;
+                self.agents[agent].report.placed += 1;
                 self.orders.push(Ours {
+                    agent,
                     id,
                     side,
                     px,
                     left: qty,
                     live: false,
+                    arrived: 0,
                     cancelling: false,
                     ahead: HashSet::new(),
                     removed_ahead: HashMap::new(),
                 });
-                id
+                (id, false)
             }
             Action::Cancel(id) => {
-                let Some(o) = self.orders.iter_mut().find(|o| o.id == id) else {
+                let Some(o) = self
+                    .orders
+                    .iter_mut()
+                    .find(|o| o.id == id && o.agent == agent)
+                else {
                     return;
                 };
                 if o.cancelling {
                     return;
                 }
                 o.cancelling = true;
-                self.report.cancels += 1;
-                id
+                self.agents[agent].report.cancels += 1;
+                (id, true)
             }
         };
-        self.pending.push_back(Pending {
-            arrive: t + self.cfg.order_latency_ns,
-            action,
+        self.seq += 1;
+        let arrive = t + self.agents[agent].lat.order_ns;
+        self.pending.push(Reverse(Pending {
+            arrive,
+            tie: splitmix64(arrive ^ (agent as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            seq: self.seq,
             id,
-        });
+            cancel,
+        }));
     }
 
     fn deliver_one(&mut self) {
-        let p = self.pending.pop_front().expect("checked");
-        match p.action {
-            Action::Cancel(id) => self.orders.retain(|o| o.id != id),
-            Action::Place { side, px, .. } => {
-                let book = self.feed.book();
-                let would_cross = book.is_some_and(|b| match side {
-                    Side::Bid => b.best_ask().is_some_and(|(a, _)| px >= a),
-                    Side::Ask => b.best_bid().is_some_and(|(b, _)| px <= b),
-                });
-                if would_cross {
-                    self.report.rejected += 1;
-                    self.orders.retain(|o| o.id != p.id);
-                    return;
-                }
-                let ahead: HashSet<OrderId> = book
-                    .map(|b| b.queue(side, px).into_iter().map(|(id, _)| id).collect())
-                    .unwrap_or_default();
-                if let Some(o) = self.orders.iter_mut().find(|o| o.id == p.id) {
-                    o.live = true;
-                    o.ahead = ahead;
-                }
-            }
+        let Reverse(p) = self.pending.pop().expect("checked");
+        if p.cancel {
+            self.orders.retain(|o| o.id != p.id);
+            return;
         }
+        let Some(k) = self.orders.iter().position(|o| o.id == p.id) else {
+            return;
+        };
+        let (agent, side, px) = (self.orders[k].agent, self.orders[k].side, self.orders[k].px);
+        let book = self.feed.book();
+        let crosses_book = book.is_some_and(|b| match side {
+            Side::Bid => b.best_ask().is_some_and(|(a, _)| px >= a),
+            Side::Ask => b.best_bid().is_some_and(|(b, _)| px <= b),
+        });
+        let crosses_sim = self.orders.iter().any(|o| {
+            o.live
+                && o.agent != agent
+                && o.side != side
+                && match side {
+                    Side::Bid => px >= o.px,
+                    Side::Ask => px <= o.px,
+                }
+        });
+        if crosses_book || crosses_sim {
+            self.agents[agent].report.rejected += 1;
+            self.orders.remove(k);
+            return;
+        }
+        let ahead: HashSet<OrderId> = book
+            .map(|b| b.queue(side, px).into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default();
+        let o = &mut self.orders[k];
+        self.arrivals += 1;
+        o.live = true;
+        o.arrived = self.arrivals;
+        o.ahead = ahead;
     }
 
     /// Before an order event is applied: an ahead order that leaves the book, or loses
@@ -466,12 +576,9 @@ impl<S: Strategy> Sim<S> {
         let order_level = self.feed.book().is_some_and(|b| b.is_order_level());
         let grace = self.cfg.ahead_grace_ns;
         let model = self.cfg.model;
-        let mut remaining = qty;
-        let mut fills = Vec::new();
-        for o in self.orders.iter_mut().filter(|o| o.live) {
-            if remaining == 0 {
-                break;
-            }
+        // eligible orders in venue priority: best price first, then first to arrive
+        let mut eligible: Vec<usize> = Vec::new();
+        for (k, o) in self.orders.iter_mut().enumerate().filter(|(_, o)| o.live) {
             o.removed_ahead
                 .retain(|_, at| t.saturating_sub(*at) <= grace);
             let (through, at_px) = crosses(o.side, o.px, px, taker);
@@ -480,30 +587,45 @@ impl<S: Strategy> Sim<S> {
                 && at_px
                 && maker_order
                     .is_some_and(|m| !o.ahead.contains(&m) && !o.removed_ahead.contains_key(&m));
-            if !(through || queue_fill) {
-                continue;
+            if through || queue_fill {
+                eligible.push(k);
             }
+        }
+        eligible.sort_by_key(|&k| {
+            let o = &self.orders[k];
+            let price_rank = match o.side {
+                Side::Bid => -o.px,
+                Side::Ask => o.px,
+            };
+            (price_rank, o.arrived)
+        });
+        let mut remaining = qty;
+        let mut fills = Vec::new();
+        for k in eligible {
+            if remaining == 0 {
+                break;
+            }
+            let o = &mut self.orders[k];
             let q = remaining.min(o.left);
             o.left -= q;
             remaining -= q;
-            fills.push((o.id, o.side, o.px, q));
+            fills.push((o.agent, o.id, o.side, o.px, q));
         }
         self.orders.retain(|o| o.left > 0);
         let m = mid(self.feed.book());
-        for (id, side, opx, q) in fills {
+        for (agent, id, side, opx, q) in fills {
+            let a = &mut self.agents[agent];
             let notional = opx as f64 * self.cfg.tick * q as f64 * self.cfg.lot;
             let fee = notional * self.cfg.maker_fee_bps / 1e4;
             let sign = match side {
                 Side::Bid => 1,
                 Side::Ask => -1,
             };
-            self.report.inventory += sign * q as i64;
-            self.report.max_abs_inventory = self
-                .report
-                .max_abs_inventory
-                .max(self.report.inventory.abs());
-            self.report.cash -= sign as f64 * notional + fee;
-            self.report.fees += fee;
+            let r = &mut a.report;
+            r.inventory += sign * q as i64;
+            r.max_abs_inventory = r.max_abs_inventory.max(r.inventory.abs());
+            r.cash -= sign as f64 * notional + fee;
+            r.fees += fee;
             let fill = Fill {
                 t,
                 id,
@@ -513,32 +635,39 @@ impl<S: Strategy> Sim<S> {
                 fee,
                 mid: m,
             };
-            for queue in &mut self.markout_queue {
+            for queue in &mut a.markout_queue {
                 queue.push_back((t, side, opx, q));
             }
-            self.view_queue
-                .push_back((t + self.cfg.feed_latency_ns, ViewItem::Fill(fill)));
-            self.report.fills.push(fill);
+            a.view_queue
+                .push_back((t + a.lat.feed_ns, ViewItem::Fill(fill)));
+            r.fills.push(fill);
         }
     }
+}
 
-    fn settle_markouts(&mut self, t: u64, m: Option<f64>) {
-        let Some(m) = m else {
-            return;
-        };
-        for (k, queue) in self.markout_queue.iter_mut().enumerate() {
-            let h = self.cfg.markout_ns[k];
-            while queue.front().is_some_and(|f| f.0 + h <= t) {
-                let (_, side, px, q) = queue.pop_front().expect("checked");
-                let sign = match side {
-                    Side::Bid => 1.0,
-                    Side::Ask => -1.0,
-                };
-                let mo = sign * (m - px as f64) * self.cfg.tick * q as f64 * self.cfg.lot;
-                let e = &mut self.report.markouts[k];
-                e.1 += 1;
-                e.2 += mo;
-            }
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn settle_markouts<S>(cfg: &Config, a: &mut Agent<S>, t: u64, m: Option<f64>) {
+    let Some(m) = m else {
+        return;
+    };
+    for (k, queue) in a.markout_queue.iter_mut().enumerate() {
+        let h = cfg.markout_ns[k];
+        while queue.front().is_some_and(|f| f.0 + h <= t) {
+            let (_, side, px, q) = queue.pop_front().expect("checked");
+            let sign = match side {
+                Side::Bid => 1.0,
+                Side::Ask => -1.0,
+            };
+            let mo = sign * (m - px as f64) * cfg.tick * q as f64 * cfg.lot;
+            let e = &mut a.report.markouts[k];
+            e.1 += 1;
+            e.2 += mo;
         }
     }
 }
@@ -801,5 +930,82 @@ mod tests {
         let b = run(cfg(FillModel::Queue), &queue_story(), bid99()).0;
         assert_eq!(a.fills, b.fills);
         assert_eq!(a.cash.to_bits(), b.cash.to_bits());
+    }
+
+    fn run_two(
+        c: Config,
+        events: &[(u64, Event)],
+        a: (Latency, Once),
+        b: (Latency, Once),
+    ) -> Vec<Report> {
+        let mut sim = Sim::with_agents(c, vec![a, b]);
+        for (t, e) in events {
+            sim.step(*t, e);
+        }
+        sim.finish_all()
+    }
+
+    fn filled(r: &Report) -> Qty {
+        r.fills.iter().map(|f| f.qty).sum()
+    }
+
+    #[test]
+    fn the_faster_agent_is_filled_first() {
+        // both bid 2 lots at 99; a 3-lot sell through 99 fills the first to arrive in full
+        let ev = vec![(0, osnap()), (100, sell(98, 3, 2))];
+        let fast = (Latency::symmetric(5), bid99());
+        let slow = (Latency::symmetric(20), bid99());
+        let r = run_two(cfg(FillModel::Pessimistic), &ev, slow, fast);
+        assert_eq!((filled(&r[0]), filled(&r[1])), (1, 2));
+        assert_eq!(r[1].inventory, 2);
+    }
+
+    #[test]
+    fn a_better_price_beats_an_earlier_arrival() {
+        let ev = vec![(0, osnap()), (100, sell(97, 2, 2))];
+        let early = (Latency::symmetric(1), Once::new(0, Side::Bid, 98, 2));
+        let better = (Latency::symmetric(30), bid99());
+        let r = run_two(cfg(FillModel::Pessimistic), &ev, early, better);
+        assert_eq!((filled(&r[0]), filled(&r[1])), (0, 2));
+    }
+
+    #[test]
+    fn agents_share_the_queue_behind_recorded_orders() {
+        // the trade against order 10 (behind both of us) has 3 lots: the first agent in
+        // gets 2, the second 1
+        let ev = queue_story();
+        let a = (Latency::symmetric(3), bid99());
+        let b = (Latency::symmetric(1), bid99());
+        let r = run_two(cfg(FillModel::Queue), &ev, a, b);
+        assert_eq!((filled(&r[0]), filled(&r[1])), (1, 2));
+    }
+
+    #[test]
+    fn simultaneous_arrivals_do_not_always_favour_the_first_agent() {
+        // two agents at the same latency place at the same instant, over many instants
+        let mut wins = [0, 0];
+        for start in 0..200u64 {
+            let t0 = start * 1_000;
+            let ev = vec![(t0, osnap()), (t0 + 100, sell(98, 2, 2))];
+            let a = (Latency::symmetric(7), Once::new(t0, Side::Bid, 99, 2));
+            let b = (Latency::symmetric(7), Once::new(t0, Side::Bid, 99, 2));
+            let r = run_two(cfg(FillModel::Pessimistic), &ev, a, b);
+            for (i, rep) in r.iter().enumerate() {
+                if filled(rep) == 2 {
+                    wins[i] += 1;
+                }
+            }
+        }
+        assert_eq!(wins[0] + wins[1], 200);
+        assert!(wins[0] > 60 && wins[1] > 60, "{wins:?}");
+    }
+
+    #[test]
+    fn an_order_crossing_another_agent_is_rejected() {
+        let ev = vec![(0, osnap()), (50, osnap())];
+        let bid = (Latency::symmetric(1), Once::new(0, Side::Bid, 100, 1));
+        let ask = (Latency::symmetric(5), Once::new(0, Side::Ask, 100, 1));
+        let r = run_two(cfg(FillModel::Pessimistic), &ev, bid, ask);
+        assert_eq!((r[0].rejected, r[1].rejected), (0, 1));
     }
 }
