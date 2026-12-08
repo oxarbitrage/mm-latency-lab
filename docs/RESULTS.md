@@ -6,7 +6,7 @@ Everything here is simulated, on recorded Bitstamp order books.
 
 1. **Being slow makes your fills worse.** The price moves against you more after each trade, and most of the damage
    is done by 25 ms. ([details](#latency-sweep-step-3a-2026-12-01), [more markets](#step-3a-on-four-more-books-2026-12-01))
-2. **If two bots run the same aggressive strategy, the faster one wins.** With `inside`, being 1 ms faster gets 2 out
+2. **If two bots run the same strategy close to the market, the faster one wins.** With `inside`, being 1 ms faster gets 2 out
    of 3 fills. ([details](#step-4b-competitors-that-see-each-other-2026-12-08))
 3. **A better price beats speed.** A bot quoting close to the market at 50 ms gets more fills than one quoting wide
    at 1 ms. ([details](#tournament-every-pair-2026-12-08))
@@ -235,15 +235,11 @@ joint spread come from a separate diagnostic on single days, not from the 13-day
 
 **Question:** to get the fill, is it better to be faster or to quote a better price?
 
-**Answer: price first, then speed.** A slow bot with a good price beats a fast bot with a worse one. Speed decides
-when both bots want the same price.
+**Answer: price first, then speed.** A slow bot quoting close to the market beats a fast bot quoting far from it.
+Speed decides between bots that follow the same rule.
 
-The four strategies:
-
-- `inside` offers a slightly better price than everyone else.
-- `join` matches the best price.
-- `fixed` stays 2 bp (0.02 %) away from the middle of the market.
-- `as` (Avellaneda–Stoikov, the textbook model) also quotes wider here.
+The bots, from closest to the middle of the market to furthest: `join` (0.5 bp on average), `inside` (0.7 bp), `fixed`
+(2 bp) and `as` (2.2 bp). [What each one does](../README.md#the-strategies).
 
 Six of the 66 races:
 
@@ -259,11 +255,13 @@ Six of the 66 races:
 - **Quoting close beats quoting wide, at any speed.** `join` and `inside` got 75–92 % of the fills against `as` and
   `fixed` in every race, on all 13 days. That is partly obvious: an order further from the market trades less. The
   point is that a 49 ms head start doesn't change it.
-- **The closer you quote, the more speed matters.** Against a slower copy of itself, the faster `inside` gets 68–74 %
+- **Speed matters most to the two bots that quote close.** Against a slower copy of itself, the faster `inside` gets 68–74 %
   of the fills, `join` 54–62 %, and `as` and `fixed` only 51–58 %, mostly within noise of even.
 - **`inside` against `join` is the uncertain one.** `inside` at 10 ms got more fills than `join` at 1 ms on 9 or 10 of
   the 13 days, depending on the fill model. What is clear is that its fills were better: one second later, the price
-  had moved 0.39 bp less against it.
+  had moved 0.39 bp less against it. `inside` is not always the better price: it beats the best recorded price 31 % of
+  the time (11–66 % by day). The rest of the time the spread is too tight for its 0.5 bp limit, and it waits behind
+  `join`.
 - **Winning fills is not winning money.** No bot shows a reliable profit, even before fees.
 
 **Setup:** each strategy at 1, 10 and 50 ms makes 12 bots, and each pair races alone, with both bots seeing each

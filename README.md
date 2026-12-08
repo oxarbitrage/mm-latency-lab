@@ -8,16 +8,32 @@ git clone https://github.com/oxarbitrage/mm-latency-lab && cd mm-latency-lab
 cargo run --release --bin race -- inside:0.5@1 inside:0.5@5 --demo
 ```
 
-This races two identical bots that step inside the best price, one 1 ms from the exchange and one 5 ms. `--demo` is
-a small synthetic market, so it runs without any data. It shows how the tool works and says nothing about real markets.
+This races two copies of the same [strategy](#the-strategies), one 1 ms from the exchange and one 5 ms. `--demo` is a
+small synthetic market, so it runs without any data. It shows how the tool works and says nothing about real markets.
 
 For engineers and researchers who want to know how much latency matters to a quoting strategy before
 building it. It's a simulator, not a trading bot.
 
+## The strategies
+
+Every bot does the same job: keep one buy order below the market price and one sell order above it, and try to earn the
+gap. They differ in how far from the middle of the market (*mid*) they quote:
+
+| Bot | In plain words | Distance from mid here |
+|---|---|---:|
+| `join` | Match the best price, whatever it is. | 0.5 bp |
+| `inside:0.5` | Beat the best price by one tick, but never go closer than 0.5 bp to mid. When the gap is already tight, stand back. | 0.7 bp |
+| `fixed:2` | Always stay 2 bp from mid. | 2 bp |
+| `as:1e-4` | Avellaneda–Stoikov, the textbook model: a distance based on volatility and how often trades arrive. After buying, it lowers both prices so that it sells sooner, and the reverse. | 2.2 bp |
+
+1 bp is 0.01 %, about €6.70 on one BTC. Distances are averages over the 13 days (for `as`, when it holds no inventory).
+All four stop buying or selling at a position limit. The number after the colon is the setting, and `@10` means 10 ms
+from the exchange.
+
 ## Results so far
 
-**Price first, then speed.** A slow bot with a good price beats a fast bot with a worse one. Speed decides when both
-bots want the same price.
+**Price first, then speed.** A slow bot quoting close to the market beats a fast bot quoting far from it. Speed decides
+between bots that follow the same rule.
 
 | Race | Who gets more fills | Share |
 |---|---|---:|
@@ -27,9 +43,6 @@ bots want the same price.
 | `inside` at 50 ms vs `fixed` at 1 ms | **the slower one** | 83 % |
 | `join` at 50 ms vs `fixed` at 1 ms | **the slower one** | 79 % |
 | `inside` at 10 ms vs `join` at 1 ms | **the slower one**, probably | 55–62 % |
-
-`inside` offers a slightly better price than everyone else, `join` matches the best price, and `fixed` stays 0.02 %
-from the middle of the market.
 
 - **A small head start is enough.** Between two `inside` bots, the one that is 1 ms faster gets 2 out of 3 fills.
 - **Winning fills is not winning money.** No bot here shows a reliable profit, even before fees.
