@@ -33,36 +33,11 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
-use book_feed::Book;
 use event_log::VenueClock;
-use matching_sim::{Action, Config, Fill, FillModel, Latency, OpenOrder, Report, Sim, Strategy};
-use mm_bot::{AsParams, AvellanedaStoikov, Calibrator, FixedSpread, Inside};
+use matching_sim::{Config, FillModel, Latency, Report, Sim, Strategy};
+use mm_bot::{race::Params, Calibrator};
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-#[derive(Clone)]
-enum Bot {
-    As(AvellanedaStoikov),
-    Fixed(FixedSpread),
-    Inside(Inside),
-}
-
-impl Strategy for Bot {
-    fn on_market(&mut self, now: u64, book: Option<&Book>, orders: &[OpenOrder]) -> Vec<Action> {
-        match self {
-            Bot::As(s) => s.on_market(now, book, orders),
-            Bot::Fixed(s) => s.on_market(now, book, orders),
-            Bot::Inside(s) => s.on_market(now, book, orders),
-        }
-    }
-    fn on_fill(&mut self, f: &Fill) {
-        match self {
-            Bot::As(s) => s.on_fill(f),
-            Bot::Fixed(s) => s.on_fill(f),
-            Bot::Inside(s) => s.on_fill(f),
-        }
-    }
-}
 
 struct Opts {
     sigma2: f64,
@@ -123,46 +98,15 @@ fn calibrate(files: &[String]) -> Res<()> {
     Ok(())
 }
 
-fn make_bot(spec: &str, o: &Opts, lot: f64) -> Res<Bot> {
-    let size = (o.size / lot).round() as u64;
-    if spec == "join" {
-        return Ok(Bot::Fixed(FixedSpread {
-            off_bps: None,
-            size,
-            q_max: o.q_max,
-            requote_ticks: o.requote,
-            inventory: 0,
-        }));
-    }
-    if let Some(g) = spec.strip_prefix("as:") {
-        return Ok(Bot::As(AvellanedaStoikov::new(AsParams {
-            gamma: g.parse()?,
-            sigma2: o.sigma2,
-            k: o.k,
-            tau_s: o.tau,
-            size,
-            q_max: o.q_max,
-            requote_ticks: o.requote,
-        })));
-    }
-    if let Some(b) = spec.strip_prefix("fixed:") {
-        return Ok(Bot::Fixed(FixedSpread {
-            off_bps: Some(b.parse()?),
-            size,
-            q_max: o.q_max,
-            requote_ticks: o.requote,
-            inventory: 0,
-        }));
-    }
-    if let Some(b) = spec.strip_prefix("inside:") {
-        return Ok(Bot::Inside(Inside {
-            floor_bps: b.parse()?,
-            size,
-            q_max: o.q_max,
-            inventory: 0,
-        }));
-    }
-    Err(format!("unknown strategy {spec}").into())
+fn make_bot(spec: &str, o: &Opts, lot: f64) -> Res<Box<dyn Strategy>> {
+    let p = Params {
+        size: o.size,
+        q_max: o.q_max,
+        requote_ticks: o.requote,
+        as_fit: Some((o.sigma2, o.k)),
+        tau_s: o.tau,
+    };
+    Ok(p.strategy(spec, lot)?)
 }
 
 struct Row {

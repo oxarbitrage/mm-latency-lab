@@ -97,6 +97,11 @@ flow. Target result: "1 ms faster than competitor X takes Y % of the fills".
 - When the recording ends, agents stop seeing each other's new orders. Two that keep answering each
   other would otherwise never finish.
 
+### Racing bots (done)
+- `mm_bot::race` and the `race` command: any strategies against each other, each at its own latency, all together
+  or every pair (`--round-robin`). Your own strategy goes in through `Entry::new` (`examples/my_strategy.rs`).
+- `mm_bot::demo`: a synthetic order-level market for trying it without data. A toy, not a source of results.
+
 ### 4c. Later
 Injected spikes, gaps and toxic flow; competitors with requote thresholds and message limits.
 

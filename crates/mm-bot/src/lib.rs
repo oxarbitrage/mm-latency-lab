@@ -3,6 +3,9 @@
 //! - [`AvellanedaStoikov`]: quotes around a reservation price shifted against inventory,
 //!   with the Avellaneda–Stoikov (2008) spread, in its constant-horizon form.
 //! - [`FixedSpread`]: a baseline that joins the touch or quotes a fixed distance from mid.
+//! - [`Inside`]: steps one tick inside the best price, down to a floor.
+//! - [`race`]: strategies against each other on one venue, each with its own latency
+//!   (also the `race` command); [`demo`]: a synthetic market to try it on.
 //! - [`Calibrator`]: estimates σ² (mid variance per second) and the trade-arrival decay
 //!   `k` (λ(δ) = A·e^(−kδ)) from replayed events.
 //!
@@ -11,6 +14,9 @@
 
 use book_feed::{Book, Event, Feed, Side};
 use matching_sim::{Action, Fill, OpenOrder, Strategy};
+
+pub mod demo;
+pub mod race;
 
 /// Avellaneda–Stoikov parameters.
 #[derive(Debug, Clone, Copy)]
@@ -43,8 +49,10 @@ impl AsParams {
     }
 }
 
-/// Quote placement shared by the strategies: keep one order per side near its target.
-fn manage(
+/// Quote placement shared by the strategies, for your own ones too: given a target price
+/// per side (`None` = no quote), keep one order of `size` lots per side within `requote`
+/// ticks of it, and cancel the rest.
+pub fn manage(
     targets: [(Side, Option<i64>); 2],
     size: u64,
     requote: i64,
@@ -75,7 +83,8 @@ fn manage(
     out
 }
 
-fn cancel_all(orders: &[OpenOrder]) -> Vec<Action> {
+/// Cancel every open order, e.g. while the book is unknown.
+pub fn cancel_all(orders: &[OpenOrder]) -> Vec<Action> {
     orders
         .iter()
         .filter(|o| !o.cancelling)

@@ -10,10 +10,8 @@ publish = false
 
 [dependencies]
 book-feed = { path = "../book-feed" }
-matching-sim = { path = "../matching-sim" }
-
-[dev-dependencies]
 event-log = { path = "../event-log" }
+matching-sim = { path = "../matching-sim" }
 
 [lints]
 workspace = true

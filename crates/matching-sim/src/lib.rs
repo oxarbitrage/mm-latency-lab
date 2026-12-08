@@ -153,6 +153,15 @@ pub trait Strategy {
     fn on_fill(&mut self, _fill: &Fill) {}
 }
 
+impl<S: Strategy + ?Sized> Strategy for Box<S> {
+    fn on_market(&mut self, now: u64, book: Option<&Book>, orders: &[OpenOrder]) -> Vec<Action> {
+        (**self).on_market(now, book, orders)
+    }
+    fn on_fill(&mut self, fill: &Fill) {
+        (**self).on_fill(fill)
+    }
+}
+
 /// Totals for a run.
 #[derive(Debug, Clone, Default)]
 pub struct Report {
