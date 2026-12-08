@@ -150,6 +150,8 @@ pub struct Rules {
     pub show_agents: bool,
     /// Maker fee, bps.
     pub fee_bps: f64,
+    /// Fee paid by the takers who hit the bots, bps. Only the [`money`] table uses it.
+    pub taker_fee_bps: f64,
     /// Race every pair separately instead of all bots together.
     pub round_robin: bool,
 }
@@ -160,6 +162,7 @@ impl Default for Rules {
             models: vec![FillModel::Pessimistic],
             show_agents: true,
             fee_bps: 0.0,
+            taker_fee_bps: 0.0,
             round_robin: false,
         }
     }
@@ -198,6 +201,12 @@ pub struct Row {
     pub pnl: f64,
     /// Markouts at 1, 10 and 60 s, bps of notional (NaN without fills).
     pub markouts_bps: [f64; 3],
+    /// Fills measured at all three horizons; the [`money`] table counts only these.
+    pub measured: usize,
+    /// Their traded value, quote currency.
+    pub measured_value: f64,
+    /// Their gain before fees at 1, 10 and 60 s, quote currency.
+    pub gain: [f64; 3],
 }
 
 /// Run every race over one market's events, in one pass.
@@ -248,6 +257,11 @@ where
                     *o = sum / volume * 1e4;
                 }
             }
+            let measured = r.fill_markouts.iter().map(Vec::len).min().unwrap_or(0);
+            let mut gain = [0.0; 3];
+            for (g, m) in gain.iter_mut().zip(&r.fill_markouts) {
+                *g = m[..measured].iter().sum();
+            }
             rows.push(Row {
                 day: day.to_string(),
                 race,
@@ -258,10 +272,34 @@ where
                 volume,
                 pnl: r.pnl(&cfg),
                 markouts_bps,
+                measured,
+                measured_value: r.fills[..measured]
+                    .iter()
+                    .map(|f| f.px as f64 * tick * f.qty as f64 * lot)
+                    .sum(),
+                gain,
             });
         }
     }
     Ok(rows)
+}
+
+/// Who gets the money in one race on one file, under one fill model: the gain at 1, 10 and
+/// 60 s of each bot (after its maker fee), of the takers who hit the bots (after theirs)
+/// and of the exchange, in that order. Quote currency; each column sums to zero.
+///
+/// The bots trade only with takers, never with each other, so the takers' row mirrors the
+/// bots' by construction. It says nothing about real takers.
+pub fn money(rows: &[&Row], rules: &Rules) -> Vec<[f64; 3]> {
+    let value: f64 = rows.iter().map(|r| r.measured_value).sum();
+    let (maker_fee, taker_fee) = (rules.fee_bps / 1e4, rules.taker_fee_bps / 1e4);
+    let mut out: Vec<[f64; 3]> = rows
+        .iter()
+        .map(|r| r.gain.map(|g| g - maker_fee * r.measured_value))
+        .collect();
+    out.push([0, 1, 2].map(|h| -rows.iter().map(|r| r.gain[h]).sum::<f64>() - taker_fee * value));
+    out.push([(maker_fee + taker_fee) * value; 3]);
+    out
 }
 
 /// Mean and standard error of the finite values (`NaN` error for fewer than two).
@@ -285,6 +323,7 @@ pub fn table(rows: &[Row], entries: &[Entry], rules: &Rules) -> String {
         }
     };
     let w = entries.iter().map(|e| e.name.len()).max().unwrap_or(0);
+    let w = w.max("who gets the money".len());
     let mut out = String::new();
     for (i, race) in rules.races(entries.len()).iter().enumerate() {
         for &model in &rules.models {
@@ -309,6 +348,47 @@ pub fn table(rows: &[Row], entries: &[Entry], rules: &Rules) -> String {
                 );
             }
             out.push('\n');
+            let here: Vec<&Row> = rows
+                .iter()
+                .filter(|r| r.race == i && r.model == model)
+                .collect();
+            let mut days: Vec<&str> = here.iter().map(|r| r.day.as_str()).collect();
+            days.sort_unstable();
+            days.dedup();
+            let split: Vec<Vec<[f64; 3]>> = days
+                .iter()
+                .map(|d| {
+                    let day: Vec<&Row> = race
+                        .iter()
+                        .flat_map(|&b| here.iter().filter(move |r| r.bot == b && r.day == *d))
+                        .copied()
+                        .collect();
+                    money(&day, rules)
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "{:<w$}  {:>18}  {:>18}  {:>18}   (quote currency; maker fee {} bp, taker fee {} bp)",
+                "who gets the money",
+                "after 1 s",
+                "after 10 s",
+                "after 60 s",
+                rules.fee_bps,
+                rules.taker_fee_bps
+            );
+            let names = race.iter().map(|&b| entries[b].name.as_str());
+            for (k, name) in names.chain(["takers", "exchange"]).enumerate() {
+                let c = [0, 1, 2].map(|h| cell(mean_se(split.iter().map(|s| s[k][h])), 2));
+                let _ = writeln!(out, "{name:<w$}  {:>18}  {:>18}  {:>18}", c[0], c[1], c[2]);
+            }
+            let left: usize = here.iter().map(|r| r.fills - r.measured).sum();
+            if left > 0 {
+                let _ = writeln!(
+                    out,
+                    "({left} fills too close to the end of the data left out)"
+                );
+            }
+            out.push('\n');
         }
     }
     out
@@ -318,7 +398,7 @@ pub fn table(rows: &[Row], entries: &[Entry], rules: &Rules) -> String {
 pub fn csv(rows: &[Row], entries: &[Entry], rules: &Rules) -> String {
     let races = rules.races(entries.len());
     let mut out =
-        String::from("day,race,model,bot,fills,share,volume,pnl,mo1s_bps,mo10s_bps,mo60s_bps\n");
+        String::from("day,race,model,bot,fills,share,volume,pnl,mo1s_bps,mo10s_bps,mo60s_bps,measured,measured_value,gain1s,gain10s,gain60s\n");
     for r in rows {
         let names: Vec<&str> = races[r.race]
             .iter()
@@ -327,7 +407,7 @@ pub fn csv(rows: &[Row], entries: &[Entry], rules: &Rules) -> String {
         let [a, b, c] = r.markouts_bps;
         let _ = writeln!(
             out,
-            "{},{},{:?},{},{},{:.4},{:.2},{:.4},{a:.4},{b:.4},{c:.4}",
+            "{},{},{:?},{},{},{:.4},{:.2},{:.4},{a:.4},{b:.4},{c:.4},{},{:.2},{:.4},{:.4},{:.4}",
             r.day,
             names.join(" vs "),
             r.model,
@@ -336,6 +416,11 @@ pub fn csv(rows: &[Row], entries: &[Entry], rules: &Rules) -> String {
             r.share,
             r.volume,
             r.pnl,
+            r.measured,
+            r.measured_value,
+            r.gain[0],
+            r.gain[1],
+            r.gain[2],
         );
     }
     out
@@ -359,6 +444,31 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(r.iter().all(|r| r.fills > 0), "{r:?}");
         assert!((r[0].share + r[1].share - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn who_gets_the_money_sums_to_zero() {
+        for (fee_bps, taker_fee_bps) in [(0.0, 0.0), (6.0, 16.0), (-1.0, 3.0)] {
+            let rules = Rules {
+                models: vec![FillModel::Pessimistic, FillModel::Queue],
+                fee_bps,
+                taker_fee_bps,
+                ..Rules::default()
+            };
+            let rows = demo_race(&["inside:0.5@1", "join@5", "fixed:2@20"], &rules);
+            for model in &rules.models {
+                let r: Vec<&Row> = rows.iter().filter(|r| r.model == *model).collect();
+                let value: f64 = r.iter().map(|r| r.measured_value).sum();
+                assert!(r.iter().all(|r| 0 < r.measured && r.measured <= r.fills));
+                let m = money(&r, &rules);
+                assert_eq!(m.len(), 5);
+                for h in 0..3 {
+                    let sum: f64 = m.iter().map(|x| x[h]).sum();
+                    assert!(sum.abs() < 1e-9 * value, "{model:?} horizon {h}: {sum}");
+                    assert!((m[4][h] - (fee_bps + taker_fee_bps) / 1e4 * value).abs() < 1e-9);
+                }
+            }
+        }
     }
 
     #[test]

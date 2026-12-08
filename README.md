@@ -28,7 +28,7 @@ gap. They differ in how far from the middle of the market (*mid*) they quote:
 
 1 bp is 0.01 %, about €6.70 on one BTC. Distances are averages over the 13 days (for `as`, when it holds no inventory).
 All four stop buying or selling at a position limit. The number after the colon is the setting, and `@10` means 10 ms
-from the exchange.
+from the exchange. Latencies are one-way: 10 ms is a 20 ms round trip.
 
 ## Results so far
 
@@ -49,6 +49,27 @@ between bots that follow the same rule.
 
 Simulated on 13 days of real Bitstamp BTC/EUR order-level data, with bots that see each other's quotes.
 [All the results](docs/RESULTS.md), including all 66 races.
+
+### Who gets the money
+
+Not the bots this time: every real trade recorded on those 13 days. Per 10,000 traded, 10 seconds after the trade:
+
+| Market | Makers, before fees | Takers, before fees | Exchange, at its lowest public fees |
+|---|---:|---:|---:|
+| BTC/EUR | +0.5 ± 0.4 | −0.5 ± 0.4 | 3.0 |
+| ETH/EUR | +0.2 ± 0.6 | −0.2 ± 0.6 | 3.0 |
+| SOL/EUR | −1.3 ± 0.2 | **+1.3 ± 0.2** | 3.0 |
+| XRP/EUR | −1.7 ± 0.2 | **+1.7 ± 0.2** | 3.0 |
+| EUR/USD | +0.4 ± 0.2 | −0.4 ± 0.2 | 0.6 |
+
+**At public fees, the exchange takes more than makers and takers win from each other.** Before fees, takers are ahead
+on SOL and XRP. On BTC and ETH the difference is too small to call. On EUR/USD makers may be slightly ahead, and the
+exchange's lead is within noise.
+
+A *maker*'s order waits in the book; a *taker* trades against it. The fee column is what the exchange would collect if
+everyone were on its cheapest public tier (makers 0, takers 0.03 %, or 0.006 % on EUR/USD). Real fees are not visible:
+most tiers pay more, and some customers pay less. Gains are measured against the market price, not realised profit.
+[Method](docs/MONEY.md) and [details](docs/RESULTS.md#who-gets-the-money-2026-12-08).
 
 ### What latency costs one bot
 
@@ -75,6 +96,8 @@ cargo run --release --bin race -- inside:0.5@10 join@1 day1.jsonl.gz day2.jsonl.
 
 With several files, results are means per file ± standard error. Bots see each other's quotes only on order-level (L3)
 data. Set `--size` and `--requote` for your market; `--round-robin` races every pair, and `--help` lists the rest.
+Each race ends with a table of who got the money: the bots, the takers who hit them and the exchange (`--fee-bps`,
+`--taker-fee-bps`).
 
 **Your strategy.** Copy [`my_strategy.rs`](crates/mm-bot/examples/my_strategy.rs): one function gets the book and your
 open orders, and returns what to place and cancel.

@@ -185,6 +185,10 @@ pub struct Report {
     pub last_mid: Option<f64>,
     /// Per horizon: (horizon ns, fills measured, summed markout in quote currency).
     pub markouts: Vec<(u64, u64, f64)>,
+    /// Per horizon: the markout of each measured fill in quote currency, in fill order
+    /// (the first entry belongs to the first fill). Fills too late to reach the horizon
+    /// are missing at the end.
+    pub fill_markouts: Vec<Vec<f64>>,
     /// Largest |inventory| reached, lots.
     pub max_abs_inventory: i64,
     /// Time integral of |inventory|, lot·ns.
@@ -348,6 +352,7 @@ impl<S: Strategy> Sim<S> {
                 markout_queue: vec![VecDeque::new(); cfg.markout_ns.len()],
                 report: Report {
                     markouts: cfg.markout_ns.iter().map(|h| (*h, 0, 0.0)).collect(),
+                    fill_markouts: vec![Vec::new(); cfg.markout_ns.len()],
                     ..Report::default()
                 },
             })
@@ -798,6 +803,7 @@ fn settle_markouts<S>(cfg: &Config, a: &mut Agent<S>, t: u64, m: Option<f64>) {
             let e = &mut a.report.markouts[k];
             e.1 += 1;
             e.2 += mo;
+            a.report.fill_markouts[k].push(mo);
         }
     }
 }

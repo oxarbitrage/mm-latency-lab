@@ -27,6 +27,7 @@ Options:
   --q-max N             inventory limit, in orders (default 5)
   --requote TICKS       keep a quote this close to its target (default 25; inside: 0)
   --fee-bps F           maker fee (default 0)
+  --taker-fee-bps F     fee of the takers who hit the bots, for the money table (default 0)
   --sigma2 X --k Y      Avellaneda-Stoikov fit (`sweep calibrate`)
   --threads N           files in parallel (default 4)
   --csv PATH            write every result";
@@ -91,6 +92,7 @@ fn real_main() -> Res<()> {
             "--q-max" => p.q_max = v()?.parse()?,
             "--requote" => p.requote_ticks = v()?.parse()?,
             "--fee-bps" => rules.fee_bps = v()?.parse()?,
+            "--taker-fee-bps" => rules.taker_fee_bps = v()?.parse()?,
             "--sigma2" => sigma2 = Some(v()?.parse()?),
             "--k" => k = Some(v()?.parse()?),
             "--threads" => threads = v()?.parse()?,

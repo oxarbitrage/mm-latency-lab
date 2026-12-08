@@ -10,7 +10,9 @@ Everything here is simulated, on recorded Bitstamp order books.
    of 3 fills. ([details](#step-4b-competitors-that-see-each-other-2026-12-08))
 3. **A better price beats speed.** A bot quoting close to the market at 50 ms gets more fills than one quoting wide
    at 1 ms. ([details](#tournament-every-pair-2026-12-08))
-4. **None of these bots makes money.** They are simple textbook rules. The results show what speed is worth, not how
+4. **At public fees, the exchange takes more than makers and takers win from each other.** Before fees, takers are
+   ahead on SOL and XRP; on BTC and ETH it is too close to call. ([details](#who-gets-the-money-2026-12-08))
+5. **None of these bots makes money.** They are simple textbook rules. The results show what speed is worth, not how
    to profit.
 
 **Words used below.** *Fill*: one of your orders trades. *Markout*: how far the price moved for you (+) or against you
@@ -24,7 +26,8 @@ and *Queue*: two ways of deciding whether a simulated order would have traded; P
 3. [Competitors that can't see each other](#step-4a-one-competitor-or-two-2026-12-01) (step 4a)
 4. [Competitors that can](#step-4b-competitors-that-see-each-other-2026-12-08) (step 4b)
 5. [Tournament: every pair](#tournament-every-pair-2026-12-08)
-6. [Reproduce](#reproduce)
+6. [Who gets the money](#who-gets-the-money-2026-12-08)
+7. [Reproduce](#reproduce)
 
 # Latency sweep, step 3a (2026-12-01)
 
@@ -82,8 +85,8 @@ Gross edge (P&L ÷ volume, before fees) at 1 ms: `as:1e-4` −0.38 bp, `as:1e-6`
 (Pessimistic). It is negative at every latency for `as:1e-4` and `join` (except `as:1e-4`'s idealised 0 ms at
 −0.06), and never above +0.8 bp for any strategy; the small positive values of `as:1e-6` at 25–100 ms are inventory
 noise (see below). Bitstamp's maker fee
-runs from 30 bp (retail) down to about 6 bp at the top public tier, so a naive quoter on this book loses money at any
-latency we can test. The study measures **how much latency costs**, not whether this strategy pays.
+runs from 30 bp (retail) down to zero (over $100m a month), so a naive quoter on this book has nothing to pay a fee
+with, and no reliable profit even at zero. (Corrected 2026-12-08: this said about 6 bp at the top public tier.) The study measures **how much latency costs**, not whether this strategy pays.
 
 - **Out of sample, the selection did not hold.** `as:1e-4` made +1.3 bp gross on the calibration days and loses
   0.38 bp on the held-out days at the same setting. Two calibration days were too few.
@@ -133,9 +136,10 @@ Change in the `join` strategy's 1 s markout compared with 1 ms (bp, Pessimistic 
   (it fills far less often).
 - **EUR/USD is the control, and it is nearly flat** (−0.13 bp at 100 ms). A slow FX book, with few informed
   takers, doesn't punish latency.
-- **No book has an edge that pays fees.** The best gross results are ETH/EUR `join` at 1 ms (+1.9 bp, P&L
-  +11 ± 20 €/day, not distinguishable from zero) and EUR/USD AS (+0.9 bp, +4.9 ± 4.2 $/day). Both are far below
-  Bitstamp's maker fee at any public tier. SOL/EUR and XRP/EUR lose 3–10 bp gross.
+- **No book has a reliable edge, even before fees.** The best gross results are ETH/EUR `join` at 1 ms (+1.9 bp, P&L
+  +11 ± 20 €/day) and EUR/USD AS (+0.9 bp, +4.9 ± 4.2 $/day); neither is distinguishable from zero. SOL/EUR and XRP/EUR
+  lose 3–10 bp gross. (Corrected 2026-12-08: this said both were below the maker fee at any public tier. The top tiers
+  charge makers nothing.)
 - EUR/USD's selected γ (1e-2) is at the edge of the grid; the other books' choices are inside it.
 - Data quality: the stale-order repair removed 151–391 orders per book over the 15 days, and none of them
   reappeared in a later venue snapshot.
@@ -225,7 +229,8 @@ picture.
 - **`inside` barely notices a `join` competitor.** It keeps 93–96 % of its solo fills, and its markout is at
   most 0.11 bp worse.
 - **There is still no edge.** Daily P&L before fees is within about 2 SE of zero for our strategy in every scenario.
-  The best gross edge, 1.2 bp, is far below any public maker fee on this venue.
+  The best gross edge is 1.2 bp. (Corrected 2026-12-08: this called it far below any public maker fee; the top tiers
+  charge makers nothing.)
 
 Caveats specific to 4b: these are simple rules that don't model each other, with no message limits or order costs.
 The recorded participants still don't react to any simulated agent. The share of time at the best price and the
@@ -271,6 +276,81 @@ means of 13 days with Pessimistic fills; the last row of the table gives both fi
 averages, none is more than 1.7 standard errors above zero, and 60 are more than 2 below. Every race:
 [TOURNAMENT.md](TOURNAMENT.md).
 
+# Who gets the money (2026-12-08)
+
+**Question:** when a trade happens on Bitstamp, who ends up ahead: the maker, the taker or the exchange?
+
+**Answer:** at public fees, the exchange. Even its cheapest public tier takes more than makers and takers win from each
+other, on all five books (on EUR/USD by a margin within noise). Before fees, takers are ahead on SOL/EUR and XRP/EUR.
+
+## The real trades
+
+Every recorded trade on the 13 held-out days, no bots. The [method](MONEY.md) was written before any result. Makers' side
+before fees, per 10,000 traded (so also in bp), mean of 13 days ± SE. The takers' side is the same with the sign flipped.
+
+| Market | Trades | Half-spread earned | Price move after 10 s | Total at 1 s | **Total at 10 s** | Total at 60 s |
+|---|---:|---:|---:|---:|---:|---:|
+| BTC/EUR | 110,713 | +1.96 ± 0.38 | −1.47 ± 0.13 | +0.46 ± 0.37 | **+0.49 ± 0.38** | +0.48 ± 0.43 |
+| ETH/EUR | 43,780 | +2.11 ± 0.47 | −1.88 ± 0.28 | −0.08 ± 0.44 | **+0.23 ± 0.56** | −0.15 ± 0.73 |
+| SOL/EUR | 58,280 | +0.95 ± 0.10 | −2.27 ± 0.24 | −1.23 ± 0.14 | **−1.32 ± 0.19** | −1.02 ± 0.29 |
+| XRP/EUR | 54,623 | +0.77 ± 0.10 | −2.43 ± 0.18 | −1.67 ± 0.13 | **−1.66 ± 0.16** | −1.46 ± 0.29 |
+| EUR/USD | 19,853 | +0.62 ± 0.12 | −0.22 ± 0.09 | +0.28 ± 0.15 | **+0.40 ± 0.20** | +0.41 ± 0.22 |
+
+The same per day, in quote currency:
+
+| Market | Traded per day | Makers at 1 s | Makers at 10 s | Makers at 60 s |
+|---|---:|---:|---:|---:|
+| BTC/EUR | 12.30 m | +290 ± 341 | +289 ± 393 | +136 ± 585 |
+| ETH/EUR | 4.42 m | +21 ± 206 | +105 ± 256 | −37 ± 317 |
+| SOL/EUR | 2.48 m | −247 ± 30 | −252 ± 45 | −182 ± 71 |
+| XRP/EUR | 2.70 m | −414 ± 51 | −386 ± 52 | −324 ± 108 |
+| EUR/USD | 3.04 m | +138 ± 85 | +189 ± 111 | +209 ± 120 |
+
+- **The maker earns the spread, then the price moves against them.** On SOL and XRP that move costs more than the spread
+  pays, at all three horizons (3.5 SE or more).
+- **BTC and ETH are too close to call.**
+- **EUR/USD: makers may be slightly ahead.** It passes 2 SE at 10 s only, and not per day. With 15 market–horizon
+  pairs, one such result can be luck.
+
+After fees, per 10,000 traded at 10 s, if everyone paid that tier (maker / taker / exchange):
+
+| Market | Top public tier | Middle tier (over $1.5m a month) | Retail |
+|---|---:|---:|---:|
+| BTC/EUR | +0.5 / −3.5 / 3.0 | −5.5 / −16.5 / 22 | −29.5 / −40.5 / 70 |
+| ETH/EUR | +0.2 / −3.2 / 3.0 | −5.8 / −16.2 / 22 | −29.8 / −40.2 / 70 |
+| SOL/EUR | −1.3 / −1.7 / 3.0 | −7.3 / −14.7 / 22 | −31.3 / −38.7 / 70 |
+| XRP/EUR | −1.7 / −1.3 / 3.0 | −7.7 / −14.3 / 22 | −31.7 / −38.3 / 70 |
+| EUR/USD | +0.4 / −1.0 / 0.6 | −0.8 / −3.6 / 4.4 | −5.6 / −8.4 / 14 |
+
+**Break-even fees** are the totals themselves. Takers break even at 1.3 bp on SOL and 1.7 bp on XRP, below the lowest
+public taker fee (3 bp); on the other three books they lose even without a fee, though not clearly. Makers break even
+at about 0.5 bp on BTC, 0.2 on ETH and 0.4 on EUR/USD (none of them firm), and lose without any fee on SOL and XRP.
+
+Caveats:
+- The recording has order ids, not trader ids. It shows makers and takers, not who they are or how fast.
+- A gain is a mark against the mid, not realised profit. Hedges and positions elsewhere are invisible.
+- Real fees are not visible. Some customers pay less than the public tiers: per the fee schedule, Bitstamp UK clients who
+  trade through Robinhood pay nothing.
+- Left out: 407 trades, 0.05–0.27 % of each book's value (156 with no valid mid before them, 251 cut off by a gap or the
+  end of a day; none lacked a taker side). Using the last mid before the horizon instead of the first one after it
+  moves no total by more than 0.03.
+- One venue, 13 days.
+
+## The same split in a race
+
+`race` now ends with this table. Two races from above, 13 days of BTC/EUR, Pessimistic fills, EUR per day after 10 s, with
+the top tier's fees (maker 0, taker 3 bp):
+
+| | `inside@1` vs `inside@5` | `inside@10` vs `join@1` |
+|---|---:|---:|
+| First bot | −0.9 ± 4.6 | −3.4 ± 5.1 |
+| Second bot | −4.0 ± 2.4 | −17.8 ± 4.4 |
+| Takers | −128 ± 29 | −176 ± 40 |
+| Exchange | +133 ± 24 | +197 ± 34 |
+
+The columns sum to zero. The takers' row mirrors the bots by construction, so it says nothing about real takers. These
+days had already been studied. Queue fills give the same picture.
+
 # Reproduce
 
 ```sh
@@ -288,6 +368,8 @@ $B run ... --lat-ms 1,5,10,25,50,100 --strategy inside:0.5 --field inside:0.5@1 
 # tournament
 cargo run --release --bin race -- --round-robin --models pess,queue --sigma2 342136.7063 --k 0.000986 \
   {join,inside:0.5,as:1e-4,fixed:2}@{1,10,50} <held-out days>.jsonl.gz
+# who gets the money in the recorded trades (one market at a time)
+cargo run --release -p mm-bot --example money -- <held-out days>.jsonl.gz
 ```
 
 The input files are event-format v2 files; any order-level feed converted to that format will work.

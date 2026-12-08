@@ -102,6 +102,11 @@ flow. Target result: "1 ms faster than competitor X takes Y % of the fills".
   or every pair (`--round-robin`). Your own strategy goes in through `Entry::new` (`examples/my_strategy.rs`).
 - `mm_bot::demo`: a synthetic order-level market for trying it without data. A toy, not a source of results.
 
+### Who gets the money (done)
+- `mm_bot::money` and `examples/money.rs`: the recorded trades split between makers, takers and the exchange.
+  Method: [MONEY.md](MONEY.md).
+- `race` ends with the same split for the bots; a test checks that it sums to zero.
+
 ### 4c. Later
 Injected spikes, gaps and toxic flow; competitors with requote thresholds and message limits.
 
