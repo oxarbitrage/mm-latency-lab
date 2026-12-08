@@ -6,6 +6,7 @@
 //! - [`Inside`]: steps one tick inside the best price, down to a floor.
 //! - [`race`]: strategies against each other on one venue, each with its own latency
 //!   (also the `race` command); [`demo`]: a synthetic market to try it on.
+//! - [`money`]: who gets the money in the recorded trades: makers, takers or the exchange.
 //! - [`Calibrator`]: estimates σ² (mid variance per second) and the trade-arrival decay
 //!   `k` (λ(δ) = A·e^(−kδ)) from replayed events.
 //!
@@ -16,6 +17,7 @@ use book_feed::{Book, Event, Feed, Side};
 use matching_sim::{Action, Fill, OpenOrder, Strategy};
 
 pub mod demo;
+pub mod money;
 pub mod race;
 
 /// Avellaneda–Stoikov parameters.
