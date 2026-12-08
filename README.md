@@ -16,18 +16,26 @@ building it. It's a simulator, not a trading bot.
 
 ## Results so far
 
-On 13 days of real Bitstamp BTC/EUR order-level data, with bots that see each other's quotes:
+**Price first, then speed.** A slow bot with a good price beats a fast bot with a worse one. Speed decides when both
+bots want the same price.
 
-- **Same strategy: speed decides.** Of two identical `inside` bots, the one that is **1 ms faster gets 2 out of 3
-  fills**, and 4 ms faster gets 3 out of 4. It got more fills on every one of the 13 days. With `join` bots, 4 ms gets
-  about 2 out of 3.
-- **Different strategies: where you quote can matter more than speed.** Bots quoting at or inside the best price get
-  75–92 % of the fills against two that quote wider, even at 50 ms against 1 ms. Between the two close ones, `inside` at
-  10 ms gets better fills than `join` at 1 ms (1 s markout +0.4 bp) and probably more of them (55–62 %, ahead on 9–10 of
-  13 days).
-- **More fills is not more money.** No bot here shows a reliable profit, even before fees.
+| Race | Who gets more fills | Share |
+|---|---|---:|
+| `inside` at 1 ms vs `inside` at 10 ms | the faster one | 74 % |
+| `join` at 1 ms vs `join` at 10 ms | the faster one | 62 % |
+| `fixed` at 1 ms vs `fixed` at 10 ms | the faster one, just | 58 % |
+| `inside` at 50 ms vs `fixed` at 1 ms | **the slower one** | 83 % |
+| `join` at 50 ms vs `fixed` at 1 ms | **the slower one** | 79 % |
+| `inside` at 10 ms vs `join` at 1 ms | **the slower one**, probably | 55–62 % |
 
-All 66 pairings of four strategies and three speeds: [tournament](docs/RESULTS.md#tournament-every-pair-2026-12-08).
+`inside` offers a slightly better price than everyone else, `join` matches the best price, and `fixed` stays 0.02 %
+from the middle of the market.
+
+- **A small head start is enough.** Between two `inside` bots, the one that is 1 ms faster gets 2 out of 3 fills.
+- **Winning fills is not winning money.** No bot here shows a reliable profit, even before fees.
+
+Simulated on 13 days of real Bitstamp BTC/EUR order-level data, with bots that see each other's quotes.
+[All the results](docs/RESULTS.md), including all 66 races.
 
 ### What latency costs one bot
 
@@ -39,7 +47,8 @@ All 66 pairings of four strategies and three speeds: [tournament](docs/RESULTS.m
 Bitstamp order-level data, 13 held-out days; a quoter that joins the best price, filled only by trades through its
 price. Standard errors are 0.22 bp or less; the numbers, method and caveats are in [docs/RESULTS.md](docs/RESULTS.md).
 
-Latency costs adverse selection, mostly in the first 25 ms. Compared with 1 ms, quoting at the best
+Slower bots get worse fills: the price moves against them more in the second after each trade (the *1 s markout*).
+Most of the damage is done by 25 ms. Compared with 1 ms, quoting at the best
 price from 25 ms away worsens the 1 s markout by 0.7–1.2 bp on four crypto books. On EUR/USD, the
 control, it is nearly flat.
 

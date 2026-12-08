@@ -1,5 +1,24 @@
 # Results
 
+## In short
+
+Everything here is simulated, on recorded Bitstamp order books.
+
+1. **Being slow makes your fills worse.** The price moves against you more after each trade, and most of the damage
+   is done by 25 ms. ([details](#latency-sweep-step-3a-2026-12-01), [more markets](#step-3a-on-four-more-books-2026-12-01))
+2. **If two bots run the same aggressive strategy, the faster one wins.** With `inside`, being 1 ms faster gets 2 out
+   of 3 fills. ([details](#step-4b-competitors-that-see-each-other-2026-12-08))
+3. **A better price beats speed.** A bot quoting close to the market at 50 ms gets more fills than one quoting wide
+   at 1 ms. ([details](#tournament-every-pair-2026-12-08))
+4. **None of these bots makes money.** They are simple textbook rules. The results show what speed is worth, not how
+   to profit.
+
+**Words used below.** *Fill*: one of your orders trades. *Markout*: how far the price moved for you (+) or against you
+(−) after a fill. *bp*: 0.01 %. *±* or *SE*: standard error; differences under about 2 SE could be luck. *Pessimistic*
+and *Queue*: two ways of deciding whether a simulated order would have traded; Pessimistic is the stricter.
+
+## Contents
+
 1. [Latency sweep on BTC/EUR](#latency-sweep-step-3a-2026-12-01) (step 3a)
 2. [The same sweep on four more books](#step-3a-on-four-more-books-2026-12-01)
 3. [Competitors that can't see each other](#step-4a-one-competitor-or-two-2026-12-01) (step 4a)
@@ -214,42 +233,45 @@ joint spread come from a separate diagnostic on single days, not from the 13-day
 
 # Tournament: every pair (2026-12-08)
 
-**Question:** across strategies and speeds, which matters more for getting the fill?
+**Question:** to get the fill, is it better to be faster or to quote a better price?
 
-**Setup:** four strategies (`join`, `inside:0.5`, `as:1e-4`, `fixed:2`) at 1, 10 and 50 ms make 12 bots. Each of the 66
-pairs races alone on the joint book, on the same 13 held-out BTC/EUR days. The design was fixed before the run, but the
-`join` and `inside` pairs had partly been seen in 4b. `fixed:2` quotes 2 bp from mid and was not tuned.
+**Answer: price first, then speed.** A slow bot with a good price beats a fast bot with a worse one. Speed decides
+when both bots want the same price.
 
-Share of the pair's fills that goes to the row's bot, in % (Pessimistic, mean of 13 days):
+The four strategies:
 
-| | `join@1` | `join@10` | `join@50` | `inside@1` | `inside@10` | `inside@50` | `as@1` | `as@10` | `as@50` | `fixed@1` | `fixed@10` | `fixed@50` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`join@1`** | – | 62 | 54 | 37 | 38 | 44 | 77 | 80 | 77 | 82 | 83 | 80 |
-| **`join@10`** | 38 | – | 57 | 41 | 45 | 48 | 75 | 77 | 80 | 77 | 81 | 82 |
-| **`join@50`** | 46 | 43 | – | 45 | 48 | 53 | 77 | 78 | 81 | 79 | 81 | 84 |
-| **`inside@1`** | 63 | 59 | 55 | – | 74 | 73 | 89 | 91 | 90 | 91 | 92 | 92 |
-| **`inside@10`** | 62 | 55 | 52 | 26 | – | 68 | 84 | 86 | 88 | 86 | 89 | 90 |
-| **`inside@50`** | 56 | 52 | 47 | 27 | 32 | – | 80 | 80 | 83 | 83 | 84 | 86 |
-| **`as@1`** | 23 | 25 | 23 | 11 | 16 | 20 | – | 58 | 53 | 54 | 62 | 57 |
-| **`as@10`** | 20 | 23 | 22 | 9 | 14 | 20 | 42 | – | 51 | 47 | 55 | 56 |
-| **`as@50`** | 23 | 20 | 19 | 10 | 12 | 17 | 47 | 49 | – | 51 | 52 | 55 |
-| **`fixed@1`** | 18 | 23 | 21 | 9 | 14 | 17 | 46 | 53 | 49 | – | 58 | 54 |
-| **`fixed@10`** | 17 | 19 | 19 | 8 | 11 | 16 | 38 | 45 | 48 | 42 | – | 53 |
-| **`fixed@50`** | 20 | 18 | 16 | 8 | 10 | 14 | 43 | 44 | 45 | 46 | 47 | – |
+- `inside` offers a slightly better price than everyone else.
+- `join` matches the best price.
+- `fixed` stays 2 bp (0.02 %) away from the middle of the market.
+- `as` (Avellaneda–Stoikov, the textbook model) also quotes wider here.
 
-Both fill models, with standard errors, markouts and P&L: [TOURNAMENT.md](TOURNAMENT.md).
+Six of the 66 races:
 
-- **Strategy decides when the quotes are far apart.** `join` and `inside` get 75–92 % of the fills against `as` and
-  `fixed`, at every combination of speeds and on all 13 days, even at 50 ms against 1 ms. Part of this is simply that
-  quotes further from mid trade less.
-- **Between copies of the same strategy, the faster one gets more fills on average in all 12 pairs.** The advantage is
-  large for `inside` (68–74 %), smaller for `join` (54–62 %) and weak for `as` and `fixed` (51–58 %, within 2 SE of even
-  unless the race is 1 ms against 10 ms).
-- **`inside` against `join` is less certain.** `inside@10` gets 61.5 ± 3.3 % against `join@1` with Pessimistic fills and
-  54.8 ± 3.7 % with Queue, which is within noise of even. It got more fills on 10 and 9 of the 13 days. Its better 1 s
-  markout (+0.39 bp, 6–8 SE) is the firmer result.
-- **No bot shows a reliable profit, even before fees.** Of the 264 daily P&L averages, none is more than 1.7 SE above
-  zero, and 60 are more than 2 SE below it.
+| Race | Who gets more fills | Share |
+|---|---|---:|
+| `inside` at 1 ms vs `inside` at 10 ms | the faster one | 74 % |
+| `join` at 1 ms vs `join` at 10 ms | the faster one | 62 % |
+| `fixed` at 1 ms vs `fixed` at 10 ms | the faster one, just | 58 % |
+| `inside` at 50 ms vs `fixed` at 1 ms | **the slower one** | 83 % |
+| `join` at 50 ms vs `fixed` at 1 ms | **the slower one** | 79 % |
+| `inside` at 10 ms vs `join` at 1 ms | **the slower one**, probably | 55–62 % |
+
+- **Quoting close beats quoting wide, at any speed.** `join` and `inside` got 75–92 % of the fills against `as` and
+  `fixed` in every race, on all 13 days. That is partly obvious: an order further from the market trades less. The
+  point is that a 49 ms head start doesn't change it.
+- **The closer you quote, the more speed matters.** Against a slower copy of itself, the faster `inside` gets 68–74 %
+  of the fills, `join` 54–62 %, and `as` and `fixed` only 51–58 %, mostly within noise of even.
+- **`inside` against `join` is the uncertain one.** `inside` at 10 ms got more fills than `join` at 1 ms on 9 or 10 of
+  the 13 days, depending on the fill model. What is clear is that its fills were better: one second later, the price
+  had moved 0.39 bp less against it.
+- **Winning fills is not winning money.** No bot shows a reliable profit, even before fees.
+
+**Setup:** each strategy at 1, 10 and 50 ms makes 12 bots, and each pair races alone, with both bots seeing each
+other's quotes, on the same 13 held-out BTC/EUR days. The design was fixed before the run, but the `join` and `inside`
+races had partly been seen in 4b. Exact settings: `inside:0.5`, `as:1e-4`, `fixed:2`, none tuned for this. Shares are
+means of 13 days with Pessimistic fills; the last row of the table gives both fill models. Of the 264 daily P&L
+averages, none is more than 1.7 standard errors above zero, and 60 are more than 2 below. Every race:
+[TOURNAMENT.md](TOURNAMENT.md).
 
 # Reproduce
 

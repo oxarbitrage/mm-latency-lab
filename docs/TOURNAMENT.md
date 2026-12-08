@@ -1,8 +1,30 @@
 # Tournament: every pair
 
-The full results behind the [tournament section](RESULTS.md#tournament-every-pair-2026-12-08). A is the first bot
-named. Means per day over 13 days ± standard error. Markout difference: A minus B, 1 s, so positive means A's fills
+Reference tables. For what they mean, read the [conclusions](RESULTS.md#tournament-every-pair-2026-12-08) first.
+
+In the long tables, A is the first bot named. Means per day over 13 days ± standard error. Markout difference: A minus B, 1 s, so positive means A's fills
 were better. P&L is in EUR per day, before fees.
+
+## Who gets the fills, at a glance
+
+Read across: `join@1` against `join@10` gets 62 % of the fills. Above 50, the row's bot won. `@1` means 1 ms.
+
+Share of the pair's fills that goes to the row's bot, in % (Pessimistic, mean of 13 days):
+
+| | `join@1` | `join@10` | `join@50` | `inside@1` | `inside@10` | `inside@50` | `as@1` | `as@10` | `as@50` | `fixed@1` | `fixed@10` | `fixed@50` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`join@1`** | – | 62 | 54 | 37 | 38 | 44 | 77 | 80 | 77 | 82 | 83 | 80 |
+| **`join@10`** | 38 | – | 57 | 41 | 45 | 48 | 75 | 77 | 80 | 77 | 81 | 82 |
+| **`join@50`** | 46 | 43 | – | 45 | 48 | 53 | 77 | 78 | 81 | 79 | 81 | 84 |
+| **`inside@1`** | 63 | 59 | 55 | – | 74 | 73 | 89 | 91 | 90 | 91 | 92 | 92 |
+| **`inside@10`** | 62 | 55 | 52 | 26 | – | 68 | 84 | 86 | 88 | 86 | 89 | 90 |
+| **`inside@50`** | 56 | 52 | 47 | 27 | 32 | – | 80 | 80 | 83 | 83 | 84 | 86 |
+| **`as@1`** | 23 | 25 | 23 | 11 | 16 | 20 | – | 58 | 53 | 54 | 62 | 57 |
+| **`as@10`** | 20 | 23 | 22 | 9 | 14 | 20 | 42 | – | 51 | 47 | 55 | 56 |
+| **`as@50`** | 23 | 20 | 19 | 10 | 12 | 17 | 47 | 49 | – | 51 | 52 | 55 |
+| **`fixed@1`** | 18 | 23 | 21 | 9 | 14 | 17 | 46 | 53 | 49 | – | 58 | 54 |
+| **`fixed@10`** | 17 | 19 | 19 | 8 | 11 | 16 | 38 | 45 | 48 | 42 | – | 53 |
+| **`fixed@50`** | 20 | 18 | 16 | 8 | 10 | 14 | 43 | 44 | 45 | 46 | 47 | – |
 
 ## Pessimistic fills
 
