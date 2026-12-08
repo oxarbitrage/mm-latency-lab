@@ -2,11 +2,24 @@
 
 How much is a millisecond worth to a market maker?
 
-A localhost lab: recorded order books are replayed into a simulated exchange, a market-making bot
-quotes against it, and `tc netem` adds delay, jitter and loss between them. Sweeping the latency
-gives the main result, a **P&L-vs-latency curve** for a given strategy and venue.
+A localhost lab: recorded order books are replayed into a simulated exchange, and a market-making bot
+quotes against it with a chosen delay in both directions. Sweeping the delay shows what latency costs a
+given strategy on a given venue.
 
-> Status: steps 1–2 done; step 3a (in-process latency sweep) done, first results in [docs/RESULTS.md](docs/RESULTS.md); step 3b (`tc netem`) not built; step 4a (competing agents) done.
+## Results so far
+
+Bitstamp order-level data, 13 held-out days. Details and caveats: [docs/RESULTS.md](docs/RESULTS.md).
+
+- **Latency costs adverse selection, mostly in the first 25 ms.** Compared with 1 ms, quoting at the best
+  price from 25 ms away worsens the 1 s markout by 0.7–1.2 bp on four crypto books. On EUR/USD, the
+  control, it is nearly flat.
+- **Against a faster copy of itself, a quoter that steps inside the best price gets about a quarter of
+  the fills**, whether it is 4 ms or 99 ms behind.
+- **No strategy here makes money after fees.** The lab measures what latency costs; it doesn't offer a
+  trading strategy.
+
+Status: steps 1, 2, 3a, 4a and 4b are done. The `tc netem` check against a real network stack (3b) is not
+built.
 
 ## Plan
 
@@ -16,8 +29,8 @@ gives the main result, a **P&L-vs-latency curve** for a given strategy and venue
    and resync.
 2. **A market-making bot.** Avellaneda–Stoikov first, GLFT later. Tracks fill rate, forward
    markouts, adverse selection, inventory and P&L.
-3. **A latency sweep.** `tc netem` on loopback/veth, both directions (feed → bot, orders →
-   exchange), at e.g. 0.1, 1, 10 and 50 ms.
+3. **A latency sweep**, both directions (feed → bot, orders → exchange), from 0 to 100 ms. In-process
+   first (3a), then a few points checked with `tc netem` on loopback/veth (3b).
 4. **Simulated competitors.** Other market-making agents with different latencies and quoting
    rules, plus injected events (spikes, gaps, toxic flow).
 5. **Later, only where the curve says speed matters:** kernel tuning and kernel bypass.
@@ -30,8 +43,8 @@ Details: [docs/PLAN.md](docs/PLAN.md).
 |---|---|
 | [`book-feed`](crates/book-feed) | Order book with explicit sync states, sequence-gap detection and resync |
 | [`event-log`](crates/event-log) | Venue-neutral event files (JSON Lines) for deterministic replay: [docs/EVENT-FORMAT.md](docs/EVENT-FORMAT.md) |
-| [`matching-sim`](crates/matching-sim) | Simulated exchange: replay, feed and order latency, pessimistic and exact-queue fill models |
-| [`mm-bot`](crates/mm-bot) | Avellaneda–Stoikov and fixed-spread quoters, calibration, and the latency sweep runner |
+| [`matching-sim`](crates/matching-sim) | Simulated exchange: replay, competing agents, feed and order latency, three fill models (pessimistic, exact queue, estimated queue) |
+| [`mm-bot`](crates/mm-bot) | Avellaneda–Stoikov, fixed-spread and inside quoters, calibration, and the latency sweep runner |
 
 ## Scope
 
@@ -42,7 +55,11 @@ here sends orders to a real venue.
 
 ```sh
 cargo test --workspace
+cargo run --release -p event-log --example replay_stats -- fixtures/synthetic-l3.jsonl
 ```
+
+The recordings behind the results are not redistributed, and the fixtures are tiny synthetic files. To run
+the sweep, convert your own data to the [event format](docs/EVENT-FORMAT.md).
 
 ## License
 

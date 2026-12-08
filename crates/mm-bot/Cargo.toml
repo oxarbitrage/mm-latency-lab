@@ -1,6 +1,6 @@
 [package]
 name = "mm-bot"
-description = "Market-making strategies for matching-sim: Avellaneda–Stoikov and a fixed-spread baseline, plus calibration"
+description = "Market-making strategies for matching-sim: Avellaneda–Stoikov, fixed-spread and inside quoters, plus calibration"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

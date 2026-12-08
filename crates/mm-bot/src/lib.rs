@@ -197,6 +197,62 @@ impl Strategy for FixedSpread {
     }
 }
 
+/// Steps one tick inside the best price it sees (its own orders are not in its view),
+/// but never closer to mid than `floor_bps`. With a joint book
+/// (`Config::show_agents`) it reacts to the other agents' quotes too, so two of them bid
+/// against each other down to the floor.
+#[derive(Debug, Clone)]
+pub struct Inside {
+    /// Minimum distance from mid, bps.
+    pub floor_bps: f64,
+    /// Order size, lots.
+    pub size: u64,
+    /// Inventory limit in order sizes.
+    pub q_max: i64,
+    /// Inventory as the strategy knows it, lots.
+    pub inventory: i64,
+}
+
+impl Inside {
+    /// Target bid and ask for a book, or `None` if it has no two-sided, uncrossed touch.
+    pub fn quotes(&self, book: &Book) -> Option<(i64, i64)> {
+        let (b, _) = book.best_bid()?;
+        let (a, _) = book.best_ask()?;
+        if b >= a {
+            return None;
+        }
+        let mid = (a + b) as f64 / 2.0;
+        let bid_cap = (mid * (1.0 - self.floor_bps / 1e4)).floor() as i64;
+        let ask_cap = (mid * (1.0 + self.floor_bps / 1e4)).ceil() as i64;
+        Some((
+            (b + 1).min(bid_cap).min(a - 1),
+            (a - 1).max(ask_cap).max(b + 1),
+        ))
+    }
+}
+
+impl Strategy for Inside {
+    fn on_market(&mut self, _now: u64, book: Option<&Book>, orders: &[OpenOrder]) -> Vec<Action> {
+        let Some((bid, ask)) = book.and_then(|b| self.quotes(b)) else {
+            return cancel_all(orders);
+        };
+        let q = self.inventory / self.size as i64;
+        manage(
+            [
+                (Side::Bid, (q < self.q_max).then_some(bid)),
+                (Side::Ask, (q > -self.q_max).then_some(ask)),
+            ],
+            self.size,
+            0,
+            orders,
+        )
+    }
+
+    fn on_fill(&mut self, f: &Fill) {
+        self.inventory += signed(f);
+    }
+}
+
 /// Estimates σ² and the trade-arrival curve from a replay.
 #[derive(Debug, Default)]
 pub struct Calibrator {
@@ -444,5 +500,30 @@ mod tests {
         let cal = c.finish().unwrap();
         assert!((cal.sigma2 - 100.0).abs() < 1e-9, "{}", cal.sigma2);
         assert!((cal.k - 0.1).abs() < 0.015, "{}", cal.k);
+    }
+
+    #[test]
+    fn inside_steps_one_tick_in_but_not_past_the_floor() {
+        let mut f = Feed::new();
+        f.apply(&Event::Snapshot {
+            seq: None,
+            depth: None,
+            bids: vec![(9_990, 1)],
+            asks: vec![(10_010, 1)],
+        });
+        let s = Inside {
+            floor_bps: 5.0,
+            size: 1,
+            q_max: 5,
+            inventory: 0,
+        };
+        // mid 10,000: one tick inside is 9,991 / 10,009, inside the 5 bp floor (9,995 / 10,005)
+        assert_eq!(s.quotes(f.book().unwrap()), Some((9_991, 10_009)));
+        let tight = Inside {
+            floor_bps: 9.5,
+            ..s
+        };
+        // the floor binds: 10,000 × (1 ∓ 9.5 bp) = 9,990.5 / 10,009.5 → 9,990 / 10,010
+        assert_eq!(tight.quotes(f.book().unwrap()), Some((9_990, 10_010)));
     }
 }

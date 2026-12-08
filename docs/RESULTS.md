@@ -1,4 +1,12 @@
-# Results: latency sweep, step 3a (2026-12-01)
+# Results
+
+1. [Latency sweep on BTC/EUR](#latency-sweep-step-3a-2026-12-01) (step 3a)
+2. [The same sweep on four more books](#step-3a-on-four-more-books-2026-12-01)
+3. [Competitors that can't see each other](#step-4a-one-competitor-or-two-2026-12-01) (step 4a)
+4. [Competitors that can](#step-4b-competitors-that-see-each-other-2026-12-08) (step 4b)
+5. [Reproduce](#reproduce)
+
+# Latency sweep, step 3a (2026-12-01)
 
 **Question:** how much does a passive market maker lose as its latency to the venue grows?
 
@@ -146,7 +154,49 @@ coin per instant). "Share" is our fills ÷ all simulated fills, the mean over da
 
 Caveats specific to 4a: the agents are identical and don't see each other's quotes (each sees the recorded book
 only), so nobody improves the touch or backs off when crowded. The recorded participants don't react to any
-simulated agent. These are the limits of a replay; step 4b would need a joint book.
+simulated agent. Step 4b removes the first limit with a joint book; the second is a limit of any replay.
+
+# Step 4b: competitors that see each other (2026-12-08)
+
+**Question:** what changes when simulated market makers see, and react to, each other's quotes?
+
+**Setup:** the same 13 held-out BTC/EUR days and latencies as 4a, with a joint book (`--show-agents`): each agent's
+feed also carries the other agents' resting orders, after its own feed delay. A new quoter, `inside:0.5`, steps one
+tick inside the best price it sees, but never closer than 0.5 bp to mid. It replaces its quote whenever its target
+moves; `join` keeps a quote that is within 25 ticks of its target. The scenarios and the 0.5 bp floor were fixed
+before any run. The competitor is always at 1 ms. Pessimistic model unless noted; the Queue model gives the same
+picture.
+
+| Our L (ms) | `inside` alone: fills/day | `inside` vs `inside@1`: fills/day, ours / theirs | our share | `inside` vs `join@1`: our share | `join` vs `join@1`: our share (blind book, 4a) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1,660 | **250 / 244** | 50.5 ± 0.7 % | 62.5 ± 3.1 % | 50.3 ± 0.4 % (50.6 %) |
+| 5 | 1,570 | 340 / 1,078 | 25.7 ± 1.2 % | 63.2 ± 3.2 % | 35.0 ± 1.0 % (42.5 %) |
+| 10 | 1,489 | 362 / 1,193 | 25.8 ± 1.5 % | 61.5 ± 3.3 % | 37.7 ± 1.0 % (46.6 %) |
+| 25 | 1,316 | 422 / 1,387 | 26.4 ± 1.9 % | 58.9 ± 3.3 % | 42.2 ± 1.0 % (52.0 %) |
+| 50 | 1,158 | 464 / 1,487 | 26.8 ± 1.7 % | 56.1 ± 3.4 % | 46.3 ± 0.9 % (55.5 %) |
+| 100 | 933 | 481 / 1,517 | 27.8 ± 1.9 % | 51.3 ± 3.3 % | 49.9 ± 1.0 % (58.3 %) |
+
+- **Against a faster copy of itself, `inside` gets about a quarter of the fills, at any latency from 5 to 100 ms.**
+  Being 4 ms behind costs the same share as being 99 ms behind. The fills still get worse with latency: the 1 s
+  markout goes from −0.43 bp at 5 ms to −1.17 bp at 100 ms.
+- **Two equally fast `inside` quoters mostly cancel each other out.** Together they get 494 fills a day; one alone gets
+  1,660. The price war does not tighten the market: they replace their quotes without ever settling (45 million
+  orders a day each), so their quotes are rarely at the best price. On 2026-11-12 a simulated bid was at the best
+  price 4 % of the time, against 18 % for one quoter alone, and the spread was unchanged (0.71 vs 0.72 bp).
+  2026-11-16 looks the same. A real venue's message limits, or a requote threshold, would stop this.
+- **Two `join` quotes that see each other hold each other up.** Each takes the other's quote for the touch, so both
+  stay at prices the market has left. On 2026-11-12 (both at 1 ms), their bid was above the best recorded bid 32 % of
+  the time (1.5 % for one alone), and the spread narrowed from 0.72 to 0.42 bp. They fill twice as often as with a
+  blind book (1,004 against 480 a day), and at 1–10 ms those fills are worse: our 1 s markout drops by 0.15–0.32 bp
+  (2–5 SE).
+- **`inside` barely notices a `join` competitor.** It keeps 93–96 % of its solo fills, and its markout is at
+  most 0.11 bp worse.
+- **There is still no edge.** Daily P&L before fees is within about 2 SE of zero for our strategy in every scenario.
+  The best gross edge, 1.2 bp, is far below any public maker fee on this venue.
+
+Caveats specific to 4b: these are simple rules that don't model each other, with no message limits or order costs.
+The recorded participants still don't react to any simulated agent. The share of time at the best price and the
+joint spread come from a separate diagnostic on single days, not from the 13-day runs.
 
 # Reproduce
 
@@ -160,6 +210,8 @@ $B run --sigma2 342136.7063 --k 0.000986 \
   --threads 13 --csv sweep.csv <held-out days>.jsonl.gz
 # step 4a: add a field of competitors
 $B run ... --lat-ms 1,5,10,25,50,100 --strategy join --field join@1 [--field join@25] <held-out days>.jsonl.gz
+# step 4b: agents see each other
+$B run ... --lat-ms 1,5,10,25,50,100 --strategy inside:0.5 --field inside:0.5@1 --show-agents <held-out days>.jsonl.gz
 ```
 
 The input files are event-format v2 files; any order-level feed converted to that format will work.

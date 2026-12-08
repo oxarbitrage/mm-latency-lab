@@ -39,6 +39,10 @@ pub enum FillModel {
     Pessimistic,
     /// Exact queue position on order-level data (pessimistic on level data).
     Queue,
+    /// Estimated queue position on a level book: on arrival the order queues behind the
+    /// displayed size at its price; prints at its price use up that size first, then fill
+    /// it. Cancels ahead are not credited (conservative). Prints through the price fill it.
+    LevelQueue,
 }
 
 /// Simulation settings.
@@ -50,6 +54,10 @@ pub struct Config {
     pub order_latency_ns: u64,
     /// Venue → strategy delay for market data and fills, ns.
     pub feed_latency_ns: u64,
+    /// Joint book (step 4b): each agent's market data also carries the other agents'
+    /// resting orders (adds, fills, cancels), so a competitor's quote can be the best price
+    /// it sees. Order-level books only. Agents never see their own orders in the feed.
+    pub show_agents: bool,
     /// How long a removed ahead order still blocks fills at our price, ns.
     pub ahead_grace_ns: u64,
     /// Maker fee in basis points of notional (negative = rebate).
@@ -68,6 +76,7 @@ impl Default for Config {
             model: FillModel::Pessimistic,
             order_latency_ns: 0,
             feed_latency_ns: 0,
+            show_agents: false,
             ahead_grace_ns: 100_000_000,
             maker_fee_bps: 0.0,
             tick: 1.0,
@@ -79,6 +88,10 @@ impl Default for Config {
 
 /// Our order id.
 pub type OurId = u64;
+
+/// Simulated orders appear in a joint book ([`Config::show_agents`]) under this id plus
+/// their [`OurId`], far above any venue id seen in practice.
+pub const SIM_ORDER_ID_BASE: OrderId = 1 << 62;
 
 /// What a strategy asks the venue to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +240,8 @@ struct Ours {
     cancelling: bool,
     ahead: HashSet<OrderId>,
     removed_ahead: HashMap<OrderId, u64>,
+    /// [`FillModel::LevelQueue`]: displayed size still ahead of us.
+    ahead_qty: Qty,
 }
 
 #[derive(Debug, Clone)]
@@ -261,7 +276,8 @@ struct Agent<S> {
 /// With several agents ([`Sim::with_agents`]) all their orders rest on the same simulated
 /// venue: a trade's quantity goes to them in price priority, then in order of arrival at
 /// the venue, so a faster agent that reaches a price first is filled first. Agents see
-/// the recorded book only, not each other's orders, and an order that would cross another
+/// the recorded book only, not each other's orders, unless [`Config::show_agents`] is set.
+/// An order that would cross another
 /// agent's resting order is rejected like one that would cross the book. (An agent's own
 /// orders are not checked against each other, as in the single-agent simulator.)
 pub struct Sim<S> {
@@ -273,6 +289,8 @@ pub struct Sim<S> {
     arrivals: u64,
     orders: Vec<Ours>,
     pending: BinaryHeap<Reverse<Pending>>,
+    /// Set while [`Sim::drain`] runs: no more joint-book updates.
+    draining: bool,
 }
 
 /// The mid, ticks, only for a synced, uncrossed book: a crossed book (a taker order
@@ -334,6 +352,7 @@ impl<S: Strategy> Sim<S> {
             arrivals: 0,
             orders: Vec::new(),
             pending: BinaryHeap::new(),
+            draining: false,
         }
     }
 
@@ -385,6 +404,28 @@ impl<S: Strategy> Sim<S> {
             a.view_queue
                 .push_back((t + a.lat.feed_ns, ViewItem::Market(event.clone())));
         }
+        // a venue image includes every resting order, ours too
+        if matches!(event, Event::OrderSnapshot { .. }) && self.joint() {
+            let live: Vec<(usize, OrderEvent)> = self
+                .orders
+                .iter()
+                .filter(|o| o.live)
+                .map(|o| {
+                    (
+                        o.agent,
+                        OrderEvent::Add {
+                            id: SIM_ORDER_ID_BASE + o.id,
+                            side: o.side,
+                            px: o.px,
+                            qty: o.left,
+                        },
+                    )
+                })
+                .collect();
+            for (owner, ev) in live {
+                self.publish(owner, t, ev);
+            }
+        }
     }
 
     /// Process, in time order, orders reaching the venue and market data / fills reaching
@@ -406,6 +447,31 @@ impl<S: Strategy> Sim<S> {
                 (_, Some((v, i))) => self.view_one(i, v),
                 (None, None) => break,
             }
+        }
+    }
+
+    /// Whether simulated orders are shown in the agents' feeds right now.
+    fn joint(&self) -> bool {
+        self.cfg.show_agents
+            && !self.draining
+            && self.agents.len() > 1
+            && self.feed.book().is_some_and(|b| b.is_order_level())
+    }
+
+    /// Show `ev` (about one of `owner`'s orders, at venue time `t`) to every other agent.
+    fn publish(&mut self, owner: usize, t: u64, ev: OrderEvent) {
+        for (j, a) in self.agents.iter_mut().enumerate() {
+            if j == owner {
+                continue;
+            }
+            let at = t + a.lat.feed_ns;
+            let k = a
+                .view_queue
+                .iter()
+                .rposition(|x| x.0 <= at)
+                .map_or(0, |k| k + 1);
+            a.view_queue
+                .insert(k, (at, ViewItem::Market(Event::Order(ev))));
         }
     }
 
@@ -439,8 +505,14 @@ impl<S: Strategy> Sim<S> {
 
     /// Deliver everything still scheduled (in-flight orders, market data and fills not
     /// yet seen by the strategies).
+    ///
+    /// In a joint book the agents' new orders are no longer shown to each other here:
+    /// agents that answer each other's quotes would otherwise never run out of events.
+    /// No trade is left to fill anyone, so fills and P&L don't depend on it.
     pub fn drain(&mut self) {
+        self.draining = true;
         self.advance(u64::MAX);
+        self.draining = false;
     }
 
     /// End the run and return the first agent's report.
@@ -471,6 +543,7 @@ impl<S: Strategy> Sim<S> {
                     cancelling: false,
                     ahead: HashSet::new(),
                     removed_ahead: HashMap::new(),
+                    ahead_qty: 0,
                 });
                 (id, false)
             }
@@ -504,7 +577,13 @@ impl<S: Strategy> Sim<S> {
     fn deliver_one(&mut self) {
         let Reverse(p) = self.pending.pop().expect("checked");
         if p.cancel {
-            self.orders.retain(|o| o.id != p.id);
+            if let Some(k) = self.orders.iter().position(|o| o.id == p.id) {
+                let o = self.orders.remove(k);
+                if o.live && self.joint() {
+                    let id = SIM_ORDER_ID_BASE + o.id;
+                    self.publish(o.agent, p.arrive, OrderEvent::Delete { id });
+                }
+            }
             return;
         }
         let Some(k) = self.orders.iter().position(|o| o.id == p.id) else {
@@ -533,11 +612,22 @@ impl<S: Strategy> Sim<S> {
         let ahead: HashSet<OrderId> = book
             .map(|b| b.queue(side, px).into_iter().map(|(id, _)| id).collect())
             .unwrap_or_default();
+        let ahead_qty = book.map_or(0, |b| b.qty_at(side, px));
         let o = &mut self.orders[k];
+        o.ahead_qty = ahead_qty;
         self.arrivals += 1;
         o.live = true;
         o.arrived = self.arrivals;
         o.ahead = ahead;
+        let ev = OrderEvent::Add {
+            id: SIM_ORDER_ID_BASE + o.id,
+            side: o.side,
+            px: o.px,
+            qty: o.left,
+        };
+        if self.joint() {
+            self.publish(agent, p.arrive, ev);
+        }
     }
 
     /// Before an order event is applied: an ahead order that leaves the book, or loses
@@ -577,7 +667,8 @@ impl<S: Strategy> Sim<S> {
         let grace = self.cfg.ahead_grace_ns;
         let model = self.cfg.model;
         // eligible orders in venue priority: best price first, then first to arrive
-        let mut eligible: Vec<usize> = Vec::new();
+        // (order index, most this print can fill it)
+        let mut eligible: Vec<(usize, Qty)> = Vec::new();
         for (k, o) in self.orders.iter_mut().enumerate().filter(|(_, o)| o.live) {
             o.removed_ahead
                 .retain(|_, at| t.saturating_sub(*at) <= grace);
@@ -588,10 +679,16 @@ impl<S: Strategy> Sim<S> {
                 && maker_order
                     .is_some_and(|m| !o.ahead.contains(&m) && !o.removed_ahead.contains_key(&m));
             if through || queue_fill {
-                eligible.push(k);
+                eligible.push((k, Qty::MAX));
+            } else if model == FillModel::LevelQueue && at_px {
+                let past = qty.saturating_sub(o.ahead_qty);
+                o.ahead_qty = o.ahead_qty.saturating_sub(qty);
+                if past > 0 {
+                    eligible.push((k, past));
+                }
             }
         }
-        eligible.sort_by_key(|&k| {
+        eligible.sort_by_key(|&(k, _)| {
             let o = &self.orders[k];
             let price_rank = match o.side {
                 Side::Bid => -o.px,
@@ -601,15 +698,39 @@ impl<S: Strategy> Sim<S> {
         });
         let mut remaining = qty;
         let mut fills = Vec::new();
-        for k in eligible {
+        for (k, cap) in eligible {
             if remaining == 0 {
                 break;
             }
             let o = &mut self.orders[k];
-            let q = remaining.min(o.left);
+            let q = remaining.min(o.left).min(cap);
             o.left -= q;
             remaining -= q;
             fills.push((o.agent, o.id, o.side, o.px, q));
+        }
+        if self.joint() {
+            let updates: Vec<(usize, OrderEvent)> = fills
+                .iter()
+                .filter_map(|&(agent, id, _, px, _)| {
+                    let o = self.orders.iter().find(|o| o.id == id)?;
+                    let sid = SIM_ORDER_ID_BASE + id;
+                    Some((
+                        agent,
+                        if o.left > 0 {
+                            OrderEvent::Modify {
+                                id: sid,
+                                px,
+                                qty: o.left,
+                            }
+                        } else {
+                            OrderEvent::Delete { id: sid }
+                        },
+                    ))
+                })
+                .collect();
+            for (agent, ev) in updates {
+                self.publish(agent, t, ev);
+            }
         }
         self.orders.retain(|o| o.left > 0);
         let m = mid(self.feed.book());
@@ -685,6 +806,8 @@ mod tests {
         qty: Qty,
         done: bool,
         fills: Vec<Fill>,
+        /// Best bid seen on each market update.
+        seen: Vec<(u64, Option<(Px, Qty)>)>,
     }
 
     impl Once {
@@ -696,12 +819,14 @@ mod tests {
                 qty,
                 done: false,
                 fills: Vec::new(),
+                seen: Vec::new(),
             }
         }
     }
 
     impl Strategy for Once {
-        fn on_market(&mut self, now: u64, _b: Option<&Book>, _o: &[OpenOrder]) -> Vec<Action> {
+        fn on_market(&mut self, now: u64, b: Option<&Book>, _o: &[OpenOrder]) -> Vec<Action> {
+            self.seen.push((now, b.and_then(|b| b.best_bid())));
             if self.done || now < self.at {
                 return Vec::new();
             }
@@ -998,6 +1123,107 @@ mod tests {
         }
         assert_eq!(wins[0] + wins[1], 200);
         assert!(wins[0] > 60 && wins[1] > 60, "{wins:?}");
+    }
+
+    /// A bids 2 lots at 100 (inside the recorded 99) at t = 0; B never trades. Returns the
+    /// best bid B saw at each update.
+    fn joint_story(show: bool, extra: Vec<(u64, Event)>) -> Vec<(u64, Option<(Px, Qty)>)> {
+        let mut ev = vec![(0, osnap()), (10, add(20, Side::Bid, 97, 1))];
+        ev.extend(extra);
+        let c = Config {
+            show_agents: show,
+            ..cfg(FillModel::Pessimistic)
+        };
+        let a = (Latency::symmetric(5), Once::new(0, Side::Bid, 100, 2));
+        let b = (Latency::symmetric(3), Once::new(u64::MAX, Side::Bid, 1, 1));
+        let mut sim = Sim::with_agents(c, vec![a, b]);
+        for (t, e) in &ev {
+            sim.step(*t, e);
+        }
+        sim.drain();
+        sim.agent_strategy(1).seen.clone()
+    }
+
+    #[test]
+    fn joint_book_shows_other_agents_orders() {
+        // A's bid reaches the venue at 5 + 5 = 10 and B sees it 3 ns later
+        let seen = joint_story(true, vec![]);
+        assert_eq!(seen.first(), Some(&(3, Some((99, 5)))));
+        assert!(seen.contains(&(13, Some((100, 2)))), "{seen:?}");
+        // off by default: B only ever sees the recorded book
+        let seen = joint_story(false, vec![]);
+        assert!(seen.iter().all(|s| s.1 == Some((99, 5))), "{seen:?}");
+    }
+
+    #[test]
+    fn joint_book_follows_fills() {
+        // a 1-lot sell through 100 leaves A with 1 lot, a second fills it
+        let seen = joint_story(true, vec![(50, sell(99, 1, 1)), (80, sell(99, 1, 1))]);
+        assert!(seen.contains(&(53, Some((100, 1)))), "{seen:?}");
+        assert_eq!(seen.last().map(|s| s.1), Some(Some((99, 5))));
+    }
+
+    /// Places when it has no order, cancels when it has one: two of these in a joint book
+    /// answer each other's every move.
+    struct Restless(u32);
+
+    impl Strategy for Restless {
+        fn on_market(&mut self, _: u64, _: Option<&Book>, orders: &[OpenOrder]) -> Vec<Action> {
+            self.0 += 1;
+            assert!(self.0 < 10_000, "the agents never stop reacting");
+            match orders.first() {
+                None => vec![Action::Place {
+                    side: Side::Bid,
+                    px: 98,
+                    qty: 1,
+                }],
+                Some(o) => vec![Action::Cancel(o.id)],
+            }
+        }
+        fn on_fill(&mut self, _: &Fill) {}
+    }
+
+    #[test]
+    fn a_run_ends_even_if_agents_keep_reacting_to_each_other() {
+        let c = Config {
+            show_agents: true,
+            ..cfg(FillModel::Pessimistic)
+        };
+        let l = Latency::symmetric(5);
+        let mut sim = Sim::with_agents(c, vec![(l, Restless(0)), (l, Restless(0))]);
+        sim.step(0, &osnap());
+        sim.step(100, &add(20, Side::Bid, 97, 1));
+        // they do react to each other while the recording runs
+        assert!(sim.agent_strategy(0).0 > 5);
+        assert_eq!(sim.finish_all().len(), 2);
+    }
+
+    #[test]
+    fn level_queue_waits_for_the_displayed_size() {
+        // level book: bid 99 shows 5 lots when our 2-lot bid arrives
+        let snap = Event::Snapshot {
+            seq: None,
+            depth: None,
+            bids: vec![(99, 5)],
+            asks: vec![(101, 5)],
+        };
+        let hit = |q| Event::Trade {
+            px: 99,
+            qty: q,
+            taker: Some(Side::Ask),
+            maker_order: None,
+            taker_order: None,
+        };
+        // 3 lots trade at 99 (2 still ahead), then 3 more: 2 use up the queue, 1 fills us
+        let ev = vec![(0, snap), (10, hit(3)), (20, hit(3))];
+        let (r, _) = run(cfg(FillModel::LevelQueue), &ev, bid99());
+        assert_eq!(
+            r.fills.iter().map(|f| (f.t, f.qty)).collect::<Vec<_>>(),
+            vec![(20, 1)]
+        );
+        // the queue model needs order ids: on a level book it fills only on trades through
+        let (r, _) = run(cfg(FillModel::Queue), &ev, bid99());
+        assert!(r.fills.is_empty());
     }
 
     #[test]

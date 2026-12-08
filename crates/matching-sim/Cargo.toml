@@ -1,6 +1,6 @@
 [package]
 name = "matching-sim"
-description = "Simulated exchange: event replay with a pessimistic queue model"
+description = "Simulated exchange: event replay with latency, competing agents and conservative fill models"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

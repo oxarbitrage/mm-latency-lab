@@ -19,7 +19,16 @@
 //! `--field SPEC@MS` (repeatable) adds simulated competitors (step 4): every run then has
 //! our strategy at latency `L` plus each field agent at its own fixed latency, all on the
 //! same venue (`Sim::with_agents`). Our rows are labelled `SPEC+FIELD`; each field agent
-//! also gets rows, labelled `field:SPEC@MS`, keyed by *our* latency.
+//! also gets rows, labelled `field:SPEC@MS`, keyed by *our* latency. `--show-agents`
+//! turns on the joint book (step 4b): agents see each other's quotes. `--models pess,queue,level`
+//! picks the fill models (default `pess,queue`; `level` estimates the queue on level books).
+//! `--fee-bps F` charges a maker fee (default 0: gross P&L). `--fills-csv PATH` writes every
+//! fill of our strategy (not the field agents'). `--feed-ms F` gives our strategy a feed delay of
+//! `F` while `--lat-ms` stays its order delay.
+//!
+//! Strategies: `as:GAMMA` (Avellaneda–Stoikov), `join` (the touch), `fixed:BPS` (a fixed
+//! distance from mid), `inside:FLOOR_BPS` (one tick inside the best price, not closer to
+//! mid than the floor).
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -27,7 +36,7 @@ use std::sync::Mutex;
 use book_feed::Book;
 use event_log::VenueClock;
 use matching_sim::{Action, Config, Fill, FillModel, Latency, OpenOrder, Report, Sim, Strategy};
-use mm_bot::{AsParams, AvellanedaStoikov, Calibrator, FixedSpread};
+use mm_bot::{AsParams, AvellanedaStoikov, Calibrator, FixedSpread, Inside};
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -35,6 +44,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 enum Bot {
     As(AvellanedaStoikov),
     Fixed(FixedSpread),
+    Inside(Inside),
 }
 
 impl Strategy for Bot {
@@ -42,12 +52,14 @@ impl Strategy for Bot {
         match self {
             Bot::As(s) => s.on_market(now, book, orders),
             Bot::Fixed(s) => s.on_market(now, book, orders),
+            Bot::Inside(s) => s.on_market(now, book, orders),
         }
     }
     fn on_fill(&mut self, f: &Fill) {
         match self {
             Bot::As(s) => s.on_fill(f),
             Bot::Fixed(s) => s.on_fill(f),
+            Bot::Inside(s) => s.on_fill(f),
         }
     }
 }
@@ -63,7 +75,13 @@ struct Opts {
     strategies: Vec<String>,
     threads: usize,
     csv: Option<String>,
+    fills_csv: Option<String>,
+    /// Our feed delay if it differs from the order delay (`--lat-ms`).
+    feed_ms: Option<f64>,
     field: Vec<(String, f64)>,
+    show_agents: bool,
+    models: Vec<FillModel>,
+    fee_bps: f64,
     files: Vec<String>,
 }
 
@@ -136,6 +154,14 @@ fn make_bot(spec: &str, o: &Opts, lot: f64) -> Res<Bot> {
             inventory: 0,
         }));
     }
+    if let Some(b) = spec.strip_prefix("inside:") {
+        return Ok(Bot::Inside(Inside {
+            floor_bps: b.parse()?,
+            size,
+            q_max: o.q_max,
+            inventory: 0,
+        }));
+    }
     Err(format!("unknown strategy {spec}").into())
 }
 
@@ -155,6 +181,8 @@ struct Row {
     mean_inv: f64,
     markouts_bps: Vec<f64>,
     late: u64,
+    /// `--fills-csv` lines.
+    fill_lines: String,
 }
 
 fn ms_to_ns(ms: f64) -> u64 {
@@ -197,6 +225,7 @@ fn row(
             })
             .collect(),
         late,
+        fill_lines: String::new(),
     }
 }
 
@@ -211,18 +240,24 @@ fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
         .to_string();
     let mut sims = Vec::new();
     for spec in &o.strategies {
-        for model in [FillModel::Pessimistic, FillModel::Queue] {
+        for &model in &o.models {
             for &lat in &o.lats {
                 let ns = ms_to_ns(lat);
                 let cfg = Config {
                     model,
                     order_latency_ns: ns,
                     feed_latency_ns: ns,
+                    show_agents: o.show_agents,
+                    maker_fee_bps: o.fee_bps,
                     tick,
                     lot,
                     ..Config::default()
                 };
-                let mut agents = vec![(Latency::symmetric(ns), make_bot(spec, o, lot)?)];
+                let ours = Latency {
+                    order_ns: ns,
+                    feed_ns: o.feed_ms.map_or(ns, ms_to_ns),
+                };
+                let mut agents = vec![(ours, make_bot(spec, o, lot)?)];
                 for (fspec, flat) in &o.field {
                     agents.push((
                         Latency::symmetric(ms_to_ns(*flat)),
@@ -258,7 +293,30 @@ fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
         } else {
             format!("{spec}+{}", field.join("+"))
         };
-        rows.push(row(&day, ours, lat, hours, late, &cfg, &reports[0]));
+        let mut ours = row(&day, ours, lat, hours, late, &cfg, &reports[0]);
+        if o.fills_csv.is_some() {
+            for f in &reports[0].fills {
+                let _ = writeln!(
+                    ours.fill_lines,
+                    "{},{},{:?},{},{},{},{},{},{},{}",
+                    ours.day,
+                    ours.strategy,
+                    ours.model,
+                    lat,
+                    f.t,
+                    if f.side == book_feed::Side::Bid {
+                        1
+                    } else {
+                        -1
+                    },
+                    f.px as f64 * tick,
+                    f.qty as f64 * lot,
+                    f.fee,
+                    f.mid.map_or(f64::NAN, |m| m * tick)
+                );
+            }
+        }
+        rows.push(ours);
         for (name, r) in field.iter().zip(&reports[1..]) {
             rows.push(row(
                 &day,
@@ -286,7 +344,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Res<Opts> {
         strategies: Vec::new(),
         threads: 8,
         csv: None,
+        fills_csv: None,
+        feed_ms: None,
         field: Vec::new(),
+        show_agents: false,
+        models: vec![FillModel::Pessimistic, FillModel::Queue],
+        fee_bps: 0.0,
         files: Vec::new(),
     };
     while let Some(a) = args.next() {
@@ -302,6 +365,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Res<Opts> {
             "--strategy" => o.strategies.push(v()?),
             "--threads" => o.threads = v()?.parse()?,
             "--csv" => o.csv = Some(v()?),
+            "--feed-ms" => o.feed_ms = Some(v()?.parse()?),
+            "--fills-csv" => o.fills_csv = Some(v()?),
+            "--show-agents" => o.show_agents = true,
+            "--fee-bps" => o.fee_bps = v()?.parse()?,
+            "--models" => {
+                o.models = v()?
+                    .split(',')
+                    .map(|m| match m {
+                        "pess" => Ok(FillModel::Pessimistic),
+                        "queue" => Ok(FillModel::Queue),
+                        "level" => Ok(FillModel::LevelQueue),
+                        _ => Err(format!("unknown model {m} (pess, queue, level)")),
+                    })
+                    .collect::<Result<_, _>>()?
+            }
             "--field" => {
                 let f = v()?;
                 let (spec, ms) = f.rsplit_once('@').ok_or("--field needs SPEC@MS")?;
@@ -375,6 +453,13 @@ fn main() -> Res<()> {
                 r.markouts_bps[2],
                 r.late
             );
+        }
+        std::fs::write(path, out)?;
+    }
+    if let Some(path) = &o.fills_csv {
+        let mut out = String::from("day,strategy,model,lat_ms,t_ns,side,px,qty,fee,mid\n");
+        for r in &rows {
+            out.push_str(&r.fill_lines);
         }
         std::fs::write(path, out)?;
     }
