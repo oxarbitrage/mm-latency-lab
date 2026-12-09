@@ -200,6 +200,7 @@ fn run_day(file: &str, o: &Opts) -> Res<Vec<Row>> {
                 let ours = Latency {
                     order_ns: ns,
                     feed_ns: o.feed_ms.map_or(ns, ms_to_ns),
+                    cancel_extra_ns: 0,
                 };
                 let mut agents = vec![(ours, make_bot(spec, o, lot)?)];
                 for (fspec, flat) in &o.field {

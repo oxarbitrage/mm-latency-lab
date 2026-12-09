@@ -228,6 +228,9 @@ pub struct Latency {
     pub order_ns: u64,
     /// Venue → strategy delay for market data and fills, ns.
     pub feed_ns: u64,
+    /// Added to `order_ns` for cancels only, ns (a venue that holds cancels back). The
+    /// order can still be filled meanwhile.
+    pub cancel_extra_ns: u64,
 }
 
 impl Latency {
@@ -236,6 +239,7 @@ impl Latency {
         Self {
             order_ns: ns,
             feed_ns: ns,
+            cancel_extra_ns: 0,
         }
     }
 }
@@ -335,6 +339,7 @@ impl<S: Strategy> Sim<S> {
         let lat = Latency {
             order_ns: cfg.order_latency_ns,
             feed_ns: cfg.feed_latency_ns,
+            cancel_extra_ns: 0,
         };
         Self::with_agents(cfg, vec![(lat, strategy)])
     }
@@ -578,7 +583,8 @@ impl<S: Strategy> Sim<S> {
             }
         };
         self.seq += 1;
-        let arrive = t + self.agents[agent].lat.order_ns;
+        let lat = self.agents[agent].lat;
+        let arrive = t + lat.order_ns + if cancel { lat.cancel_extra_ns } else { 0 };
         self.pending.push(Reverse(Pending {
             arrive,
             tie: splitmix64(arrive ^ (agent as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -982,6 +988,45 @@ mod tests {
         let (r, _) = run(c, &ev, bid99());
         assert_eq!(r.fills.len(), 1);
         assert_eq!(r.fills[0].t, 60);
+    }
+
+    /// Places one bid at 99 on the first update and cancels it on the next one.
+    struct PlaceThenCancel;
+
+    impl Strategy for PlaceThenCancel {
+        fn on_market(&mut self, now: u64, _b: Option<&Book>, o: &[OpenOrder]) -> Vec<Action> {
+            match o.first() {
+                None if now == 0 => vec![Action::Place {
+                    side: Side::Bid,
+                    px: 99,
+                    qty: 1,
+                }],
+                Some(o) if !o.cancelling => vec![Action::Cancel(o.id)],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_extra_delays_cancels_only() {
+        // placed at 0, live at 10; cancel sent at 20, at the venue at 30 + extra;
+        // a trade through the order at 50
+        let fills = |extra| {
+            let lat = Latency {
+                order_ns: 10,
+                cancel_extra_ns: extra,
+                ..Latency::default()
+            };
+            let mut sim =
+                Sim::with_agents(cfg(FillModel::Pessimistic), vec![(lat, PlaceThenCancel)]);
+            sim.step(0, &osnap());
+            sim.step(20, &add(20, Side::Bid, 90, 1));
+            sim.step(50, &sell(98, 1, 2));
+            sim.finish().fills.len()
+        };
+        assert_eq!(fills(0), 0);
+        assert_eq!(fills(19), 0);
+        assert_eq!(fills(21), 1);
     }
 
     #[test]
